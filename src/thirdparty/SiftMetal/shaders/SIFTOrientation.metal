@@ -88,11 +88,9 @@ static void smoothHistogram(
 }
 
 
-// One threadgroup per keypoint. Threads accumulate disjoint subsets of the
-// sampling window into private slices of threadgroup memory (no atomics),
-// which are then reduced into a shared histogram. This replaces the previous
-// one-thread-per-keypoint design whose per-thread histogram arrays spilled
-// to scratch memory and whose sampling loop ran serially.
+// One threadgroup per keypoint. Threads accumulate directly into a compact
+// 36-bin fixed-point atomic histogram (144 bytes vs. 4.6 KB per-thread array),
+// then convert to float for smoothing and peak extraction.
 kernel void siftOrientation(
     device SIFTOrientationResult * results [[buffer(0)]],
     device SIFTOrientationKeypoint * keypoints [[buffer(1)]],
@@ -104,15 +102,15 @@ kernel void siftOrientation(
     const int bins = SIFT_ORIENTATION_HISTOGRAM_BINS;
     const int numThreads = SIFT_ORIENTATION_THREADS;
 
-    threadgroup float partials[SIFT_ORIENTATION_THREADS]
-                              [SIFT_ORIENTATION_HISTOGRAM_BINS];
+    threadgroup atomic_uint histogramFixed[SIFT_ORIENTATION_HISTOGRAM_BINS];
     threadgroup float histogram[SIFT_ORIENTATION_HISTOGRAM_BINS];
 
     const SIFTOrientationKeypoint keypoint = keypoints[groupId];
 
-    for (int b = 0; b < bins; b++) {
-        partials[tid][b] = 0;
+    for (int b = int(tid); b < bins; b += numThreads) {
+        atomic_store_explicit(&histogramFixed[b], 0u, memory_order_relaxed);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int x = round(keypoint.absoluteX / parameters.delta);
     const int y = round(keypoint.absoluteY / parameters.delta);
@@ -162,18 +160,18 @@ kernel void siftOrientation(
             bin -= bins;
         }
 
-        partials[tid][bin] += w * magnitude;
+        const uint fixedVal = uint(
+            clamp(round(w * magnitude * 65536.0f), 0.0f, 655360.0f));
+        atomic_fetch_add_explicit(&histogramFixed[bin], fixedVal,
+                                  memory_order_relaxed);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Reduce the per-thread partials into the shared histogram.
     for (int b = int(tid); b < bins; b += numThreads) {
-        float sum = 0;
-        for (int t = 0; t < numThreads; t++) {
-            sum += partials[t][b];
-        }
-        histogram[b] = sum;
+        histogram[b] = float(atomic_load_explicit(&histogramFixed[b],
+                                                  memory_order_relaxed)) *
+                       (1.0f / 65536.0f);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);

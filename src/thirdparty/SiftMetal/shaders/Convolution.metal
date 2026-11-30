@@ -45,7 +45,7 @@ kernel void convolutionX(
 
 
 kernel void convolutionY(
-    texture2d<float, access::write> outputTexture [[texture(0)]],
+    texture2d_array<float, access::write> outputTexture [[texture(0)]],
     texture2d<float, access::read> inputTexture [[texture(1)]],
     constant float * weights [[buffer(0)]],
     constant SeedConvolutionParameters & parameters [[buffer(1)]],
@@ -71,5 +71,5 @@ kernel void convolutionY(
             sum += weights[i] * inputTexture.read(uint2(gid.x, uint(y))).r;
         }
     }
-    outputTexture.write(float4(sum, 0, 0, 1), gid);
+    outputTexture.write(float4(sum, 0, 0, 1), gid, 0);
 }

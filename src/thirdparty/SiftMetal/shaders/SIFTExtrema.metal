@@ -80,26 +80,26 @@ kernel void siftExtremaList(
         return;
     }
 
-    float minimum = +1000;
-    float maximum = -1000;
-
+    bool isMinimum = true;
+    bool isMaximum = true;
     for (int i = 0; i < 26; i++) {
-        float neighborValue = fetch(inputTexture, g, s, i);
-        minimum = min(minimum, neighborValue);
-        maximum = max(maximum, neighborValue);
+        const float neighborValue = fetch(inputTexture, g, s, i);
+        isMinimum = isMinimum && (value < neighborValue);
+        isMaximum = isMaximum && (value > neighborValue);
+        if (!isMinimum && !isMaximum) {
+            return;
+        }
     }
 
-    if ((value < minimum) || (value > maximum)) {
-        // Extrema are rare, so contention on the global counter is
-        // negligible; this avoids staging results in threadgroup memory.
-        const uint i =
-            atomic_fetch_add_explicit(outputCount, 1u, memory_order_relaxed);
-        if (i < parameters.capacity) {
-            SIFTExtremaResult result;
-            result.x = g.x;
-            result.y = g.y;
-            result.scale = s;
-            output[i] = result;
-        }
+    // Extrema are rare, so contention on the global counter is
+    // negligible; this avoids staging results in threadgroup memory.
+    const uint i =
+        atomic_fetch_add_explicit(outputCount, 1u, memory_order_relaxed);
+    if (i < parameters.capacity) {
+        SIFTExtremaResult result;
+        result.x = g.x;
+        result.y = g.y;
+        result.scale = s;
+        output[i] = result;
     }
 }

@@ -13,50 +13,11 @@
 using namespace metal;
 
 
-static bool normalizeFeatures(
-    int count,
-    threadgroup float * features
-) {
-    float magnitude = 0;
-    for (int i = 0; i < count; i++) {
-        float f = features[i];
-        if (!isfinite(f)) {
-            return false;
-        }
-        magnitude += (f * f);
-    }
-    if (!isfinite(magnitude) || magnitude <= 0.0f) {
-        return false;
-    }
-    const float d = 1.0 / sqrt(magnitude);
-    for (int i = 0; i < count; i++) {
-        features[i] *= d;
-    }
-    return true;
-}
-
-
-static void thresholdFeatures(
-    int count,
-    threadgroup float * features,
-    float threshold
-) {
-    for (int i = 0; i < count; i++) {
-        features[i] = min(features[i], threshold);
-    }
-}
-
-
-// One threadgroup of d*d threads per descriptor. Thread t owns spatial
-// histogram cell (t % d, t / d) and its orientation bins, stored at
-// features[t * bins ... t * bins + bins), which matches the serial layout
-// (y * d + x) * bins + b. Every thread walks the full sampling window (the
-// per-sample texture read and setup are uniform across the threadgroup and
-// served from cache); each applies its own cell's bilinear weight
-// max(0, 1 - |bx - cellX|) * max(0, 1 - |by - cellY|), which reproduces the
-// original scatter exactly, including the degenerate integer-coordinate
-// cases. This removes the previous per-thread 128-float histogram (register
-// spill) and parallelizes the scatter.
+// One SIMD group (32 threads) per descriptor: two threads per spatial
+// histogram cell (cellIdx = tid >> 1, halfIdx = tid & 1). Each cell scans only
+// the tight conservative bounding box intersecting its support, merges the two
+// halves with simd_shuffle_xor, and all 32 threads run two-pass L2/root-clamp
+// normalization in parallel using simd_sum / simd_all.
 kernel void siftDescriptors(
     device SIFTDescriptorResult * results [[buffer(0)]],
     device SIFTDescriptorInput * inputs [[buffer(1)]],
@@ -67,7 +28,6 @@ kernel void siftDescriptors(
 ) {
     const int d = SIFT_DESCRIPTOR_HISTOGRAM_WIDTH; // 4
     const int bins = SIFT_DESCRIPTOR_ORIENTATION_BINS; // 8
-    const int featureCount = d * d * bins; // 128
     const float tau = 2 * M_PI_F;
 
     threadgroup float features[SIFT_DESCRIPTOR_FEATURE_COUNT];
@@ -107,45 +67,58 @@ kernel void siftDescriptors(
     const float histogramWidth = 3.0 * scale; // 3.0 constant from Whess (OpenSIFT)
     const int radius = histogramWidth * sqrt(2.0) * ((float)d + 1.0) * 0.5 + 0.5;
 
-    // This thread's histogram cell and its bins.
-    const int cellX = int(tid) % d;
-    const int cellY = int(tid) / d;
-    threadgroup float * cell = features + tid * bins;
+    const int cellIdx = int(tid >> 1);
+    const int halfIdx = int(tid & 1u);
+    const int cellX = cellIdx & 3;
+    const int cellY = cellIdx >> 2;
+
+    float localBins[SIFT_DESCRIPTOR_ORIENTATION_BINS];
     for (int b = 0; b < bins; b++) {
-        cell[b] = 0;
+        localBins[b] = 0.0f;
     }
 
     const int cx = int(round(px));
     const int cy = int(round(py));
 
-    for (int j = -radius; j <= +radius; j++) {
-        for (int i = -radius; i <= +radius; i++) {
-            const int sampleX = cx + j;
-            const int sampleY = cy + i;
-            if (sampleX < 1 || sampleY < 1 ||
-                sampleX >= parameters.width - 1 ||
-                sampleY >= parameters.height - 1) {
-                continue;
-            }
+    const float rx0 = (float)cellX - 1.5f;
+    const float ry0 = (float)cellY - 1.5f;
+    const float centerDx = histogramWidth * (cosT * rx0 - sinT * ry0);
+    const float centerDy = histogramWidth * (sinT * rx0 + cosT * ry0);
+    const float halfExtent = histogramWidth * (abs(cosT) + abs(sinT)) + 1.0f;
+
+    const int minX = max(max(1, cx - radius), int(floor(px + centerDx - halfExtent)));
+    const int maxX = min(min(parameters.width - 2, cx + radius),
+                         int(ceil(px + centerDx + halfExtent)));
+    const int minY = max(max(1, cy - radius), int(floor(py + centerDy - halfExtent)));
+    const int maxY = min(min(parameters.height - 2, cy + radius),
+                         int(ceil(py + centerDy + halfExtent)));
+
+    if (minX <= maxX && minY <= maxY) {
+        const int boxW = maxX - minX + 1;
+        const int boxH = maxY - minY + 1;
+        const int boxCount = boxW * boxH;
+
+        for (int idx = halfIdx; idx < boxCount; idx += 2) {
+            const int sampleX = minX + (idx % boxW);
+            const int sampleY = minY + (idx / boxW);
 
             const float dx = (float)sampleX - px;
             const float dy = (float)sampleY - py;
-            float rx = (cosT * dx + sinT * dy) / histogramWidth;
-            float ry = (-sinT * dx + cosT * dy) / histogramWidth;
-            float bx = rx + (float)(d / 2) - 0.5;
-            float by = ry + (float)(d / 2) - 0.5;
+            const float rx = (cosT * dx + sinT * dy) / histogramWidth;
+            const float ry = (-sinT * dx + cosT * dy) / histogramWidth;
+            const float bx = rx + 1.5f;
+            const float by = ry + 1.5f;
             if (!isfinite(bx) || !isfinite(by)) {
                 continue;
             }
 
-            // Gather: this cell's share of the bilinear scatter.
             const float wx = 1.0f - abs(bx - (float)cellX);
             const float wy = 1.0f - abs(by - (float)cellY);
             if (wx <= 0.0f || wy <= 0.0f) {
                 continue;
             }
 
-            float2 g = siftGradientAt(
+            const float2 g = siftGradientAt(
                 gaussianTextures, sampleX, sampleY, uint(input.scale),
                 parameters.width, parameters.height);
             if (!all(isfinite(g)) || g.g <= 0.0f) {
@@ -154,7 +127,7 @@ kernel void siftDescriptors(
             // Use UBC / SiftGPU relative orientation (angle0 - angle) so
             // descriptors match CPU TransformVLFeatToUBCFeatureDescriptors.
             float orientation = input.theta - g.r;
-            float magnitude = g.g;
+            const float magnitude = g.g;
             while (orientation < 0) {
                 orientation += tau;
             }
@@ -162,25 +135,24 @@ kernel void siftDescriptors(
                 orientation -= tau;
             }
 
-            // Bin
-            float bin = orientation * binsPerRadian;
+            const float bin = orientation * binsPerRadian;
             if (!isfinite(bin)) {
                 continue;
             }
 
-            // Total contribution
-            float exponentNumerator = rx * rx + ry * ry;
-            float w = exp(-exponentNumerator / exponentDenominator);
-            float value = magnitude * w;
+            const float exponentNumerator = rx * rx + ry * ry;
+            const float w = exp(-exponentNumerator / exponentDenominator);
+            const float value = magnitude * w;
             if (!isfinite(value) || value <= 0.0f) {
                 continue;
             }
             const float wxy = wx * wy * value;
 
-            int ba = int(floor(bin));
+            const float binFloor = floor(bin);
+            int ba = int(binFloor);
             int bb = int(ceil(bin));
-            const float bMax = bin - floor(bin);
-            const float bMin = 1 - bMax;
+            const float bMax = bin - binFloor;
+            const float bMin = 1.0f - bMax;
             if (ba < 0) {
                 ba += bins;
             }
@@ -193,32 +165,81 @@ kernel void siftDescriptors(
             if (bb >= bins) {
                 bb -= bins;
             }
-            cell[ba] += wxy * bMin;
-            cell[bb] += wxy * bMax;
+            localBins[ba] += wxy * bMin;
+            localBins[bb] += wxy * bMax;
         }
     }
 
+    // Merge the two threads sharing each spatial cell.
+    for (int b = 0; b < bins; b++) {
+        const float combined =
+            localBins[b] + simd_shuffle_xor(localBins[b], 1);
+        if (halfIdx == 0) {
+            features[cellIdx * bins + b] = combined;
+        }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Normalization touches only 128 values; run it serially.
-    if (tid != 0) {
-        return;
-    }
-    device SIFTDescriptorResult & result = results[groupId];
-    result.keypoint = input.keypoint;
-    result.theta = input.theta;
+    // All 32 threads normalize 4 elements each in parallel.
+    const uint base = tid * 4u;
+    float4 v = float4(features[base + 0],
+                      features[base + 1],
+                      features[base + 2],
+                      features[base + 3]);
 
-    if (!normalizeFeatures(featureCount, features)) {
-        result.valid = 0;
+    if (!simd_all(all(isfinite(v)))) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
+        }
         return;
     }
-    thresholdFeatures(featureCount, features, 0.2);
-    if (!normalizeFeatures(featureCount, features)) {
-        result.valid = 0;
+
+    float mag = simd_sum(dot(v, v));
+    if (!isfinite(mag) || !(mag > 0.0f)) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
+        }
         return;
     }
-    for (int i = 0; i < featureCount; i++) {
-        result.features[i] = features[i];
+    v *= rsqrt(mag);
+    v = min(v, 0.2f);
+
+    mag = simd_sum(dot(v, v));
+    if (!isfinite(mag) || !(mag > 0.0f)) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
+        }
+        return;
     }
-    result.valid = 1;
+    v *= rsqrt(mag);
+
+    if (!simd_all(all(isfinite(v)))) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
+        }
+        return;
+    }
+
+    device SIFTDescriptorResult & result = results[groupId];
+    result.features[base + 0] = v.x;
+    result.features[base + 1] = v.y;
+    result.features[base + 2] = v.z;
+    result.features[base + 3] = v.w;
+    if (tid == 0) {
+        result.keypoint = input.keypoint;
+        result.theta = input.theta;
+        result.valid = 1;
+    }
 }

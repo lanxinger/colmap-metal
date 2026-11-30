@@ -114,8 +114,8 @@ cmake -S "$ceres_wrapper" -B "$build_root/dependency-build/$sdk-ceres" \
   -DEigen3_DIR="$common_prefix/share/eigen3/cmake" \
   -Dglog_DIR="$prefix/lib/cmake/glog" \
   -DMINIGLOG=OFF -DGFLAGS=OFF -DSUITESPARSE=OFF -DEIGENMETIS=OFF \
-  -DEIGENSPARSE=ON -DACCELERATESPARSE=ON -DLAPACK=OFF -DUSE_CUDA=OFF \
-  -DSCHUR_SPECIALIZATIONS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF \
+  -DEIGENSPARSE=ON -DACCELERATESPARSE=ON -DLAPACK=ON -DUSE_CUDA=OFF \
+  -DSCHUR_SPECIALIZATIONS=ON -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF \
   -DBUILD_DOCUMENTATION=OFF -DPROVIDE_UNINSTALL_TARGET=OFF
 cmake --build "$build_root/dependency-build/$sdk-ceres" --parallel "$jobs"
 cmake --install "$build_root/dependency-build/$sdk-ceres"

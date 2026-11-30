@@ -123,7 +123,8 @@ class SiftMetalMatcher {
 
   bool Match(const uint8_t* descriptors1, int num_descriptors1,
              const uint8_t* descriptors2, int num_descriptors2,
-             const MatchOptions& options, std::vector<MatchResult>* matches);
+             const MatchOptions& options, std::vector<MatchResult>* matches,
+             uint64_t cache_key1 = 0, uint64_t cache_key2 = 0);
 
   // matrix is row-major. For EPIPOLAR, it is E/F. For HOMOGRAPHY, it maps
   // image1 points to image2 points.
@@ -135,7 +136,8 @@ class SiftMetalMatcher {
                    MatchGuidedGeometry guided_geometry,
                    const float matrix[9],
                    float max_residual,
-                   std::vector<MatchResult>* matches);
+                   std::vector<MatchResult>* matches,
+                   uint64_t cache_key1 = 0, uint64_t cache_key2 = 0);
 
   bool MatchGuidedTangent(const uint8_t* descriptors1, int num_descriptors1,
                           const MatchCamRayWithJac* cam_rays1,
@@ -144,7 +146,8 @@ class SiftMetalMatcher {
                           const MatchOptions& options,
                           const float essential_matrix[9],
                           float max_residual,
-                          std::vector<MatchResult>* matches);
+                          std::vector<MatchResult>* matches,
+                          uint64_t cache_key1 = 0, uint64_t cache_key2 = 0);
 
  private:
   std::unique_ptr<SiftMetalMatcherImpl> impl_;

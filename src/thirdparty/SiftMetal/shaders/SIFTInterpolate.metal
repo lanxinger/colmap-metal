@@ -17,147 +17,77 @@ static inline uint2 textureCoord(int x, int y) {
     return uint2(uint(x), uint(y));
 }
 
-bool isOnEdge(
-    texture2d_array<float, access::read> t [[texture(0)]],
-    int x,
-    int y,
-    int s,
-    float edgeThreshold
-) {
-    const float v = t.read(textureCoord(x, y), s).r;
-    
-    // Compute the 2d Hessian at pixel (i,j) - i = y, j = x
-    // IPOL implementation uses hxx for y axis, and hyy for x axis
-    const float zn = t.read(textureCoord(x, y - 1), s).r;
-    const float zp = t.read(textureCoord(x, y + 1), s).r;
-    const float pz = t.read(textureCoord(x + 1, y), s).r;
-    const float nz = t.read(textureCoord(x - 1, y), s).r;
-    const float pp = t.read(textureCoord(x + 1, y + 1), s).r;
-    const float np = t.read(textureCoord(x - 1, y + 1), s).r;
-    const float pn = t.read(textureCoord(x + 1, y - 1), s).r;
-    const float nn = t.read(textureCoord(x - 1, y - 1), s).r;
+struct DoGStencil {
+    float zzz;
+    float pzz;
+    float nzz;
+    float zpz;
+    float znz;
+    float zzp;
+    float zzn;
+    float ppz;
+    float nnz;
+    float npz;
+    float pnz;
+    float pzp;
+    float nzp;
+    float zpp;
+    float znp;
+    float pzn;
+    float nzn;
+    float zpn;
+    float znn;
+};
 
-    const float hxx = zn + zp - 2 * v;
-    const float hyy = pz + nz - 2 * v;
-    const float hxy = ((pp - np) - (pn - nn)) * 0.25;
-    
-    // Whess
-    const float trace = hxx + hyy;
-    const float determinant = (hxx * hyy) - (hxy * hxy);
-    
-    if (determinant <= 0) {
-        // Negative determinant -> curvatures have different signs
-        return true;
-    }
-    
-//    let edgeThreshold = configuration.edgeThreshold
-    const float threshold = ((edgeThreshold + 1) * (edgeThreshold + 1)) / edgeThreshold;
-    const float curvature = (trace * trace) / determinant;
-    
-    if (curvature >= threshold) {
-        // Feature is on an edge
-        return true;
-    }
-    
-    // Feature is not on an edge
-    return false;
-}
-
-
-float3 derivatives3D(
+static inline DoGStencil loadStencil(
     texture2d_array<float, access::read> t [[texture(0)]],
     int x,
     int y,
     int s
 ) {
-    const float pzz = t.read(textureCoord(x + 1, y), s).r;
-    const float nzz = t.read(textureCoord(x - 1, y), s).r;
-    const float zpz = t.read(textureCoord(x, y + 1), s).r;
-    const float znz = t.read(textureCoord(x, y - 1), s).r;
-    const float zzp = t.read(textureCoord(x, y), s + 1).r;
-    const float zzn = t.read(textureCoord(x, y), s - 1).r;
+    DoGStencil st;
+    st.zzz = t.read(textureCoord(x, y), s).r;
 
-    // x: (i[c.z][c.x + 1, c.y] - i[c.z][c.x - 1, c.y]) * 0.5,
-    // y: (i[c.z][c.x, c.y + 1] - i[c.z][c.x, c.y - 1]) * 0.5,
-    // z: (i[c.z + 1][c.x, c.y] - i[c.z - 1][c.x, c.y]) * 0.5
+    st.pzz = t.read(textureCoord(x + 1, y), s).r;
+    st.nzz = t.read(textureCoord(x - 1, y), s).r;
+    st.zpz = t.read(textureCoord(x, y + 1), s).r;
+    st.znz = t.read(textureCoord(x, y - 1), s).r;
+    st.ppz = t.read(textureCoord(x + 1, y + 1), s).r;
+    st.nnz = t.read(textureCoord(x - 1, y - 1), s).r;
+    st.npz = t.read(textureCoord(x - 1, y + 1), s).r;
+    st.pnz = t.read(textureCoord(x + 1, y - 1), s).r;
 
+    st.zzp = t.read(textureCoord(x, y), s + 1).r;
+    st.pzp = t.read(textureCoord(x + 1, y), s + 1).r;
+    st.nzp = t.read(textureCoord(x - 1, y), s + 1).r;
+    st.zpp = t.read(textureCoord(x, y + 1), s + 1).r;
+    st.znp = t.read(textureCoord(x, y - 1), s + 1).r;
+
+    st.zzn = t.read(textureCoord(x, y), s - 1).r;
+    st.pzn = t.read(textureCoord(x + 1, y), s - 1).r;
+    st.nzn = t.read(textureCoord(x - 1, y), s - 1).r;
+    st.zpn = t.read(textureCoord(x, y + 1), s - 1).r;
+    st.znn = t.read(textureCoord(x, y - 1), s - 1).r;
+    return st;
+}
+
+static inline float3 derivativesFromStencil(thread const DoGStencil& st) {
     return float3(
-        (pzz - nzz) * 0.5,
-        (zpz - znz) * 0.5,
-        (zzp - zzn) * 0.5
+        (st.pzz - st.nzz) * 0.5f,
+        (st.zpz - st.znz) * 0.5f,
+        (st.zzp - st.zzn) * 0.5f
     );
 }
 
+static inline float3x3 hessianFromStencil(thread const DoGStencil& st) {
+    const float dxx = st.pzz + st.nzz - 2.0f * st.zzz;
+    const float dyy = st.zpz + st.znz - 2.0f * st.zzz;
+    const float dss = st.zzp + st.zzn - 2.0f * st.zzz;
 
-float interpolateContrast(
-    texture2d_array<float, access::read> t [[texture(0)]],
-    int x,
-    int y,
-    int s,
-    float3 alpha
-) {
-    const float3 dD = derivatives3D(t, x, y, s);
-    const float v = t.read(textureCoord(x, y), s).r;
-    return v + 0.5f * dot(dD, alpha);
-}
+    const float dxy = (st.ppz - st.npz - st.pnz + st.nnz) * 0.25f;
+    const float dxs = (st.pzp - st.nzp - st.pzn + st.nzn) * 0.25f;
+    const float dys = (st.zpp - st.znp - st.zpn + st.znn) * 0.25f;
 
-
-// Computes the 3D Hessian matrix.
-//  ⎡ Ixx Ixy Ixs ⎤
-//
-//    Ixy Iyy Iys
-//
-//  ⎣ Ixs Iys Iss ⎦
-float3x3 hessian3D(
-    texture2d_array<float, access::read> t [[texture(0)]],
-    int x,
-    int y,
-    int s
-) {
-    // z = zero, p = positive, n = negative
-    const float zzz = t.read(textureCoord(x, y), s).r;
-    
-    const float pzz = t.read(textureCoord(x + 1, y), s).r;
-    const float nzz = t.read(textureCoord(x - 1, y), s).r;
-    
-    const float zpz = t.read(textureCoord(x, y + 1), s).r;
-    const float znz = t.read(textureCoord(x, y - 1), s).r;
-
-    const float zzp = t.read(textureCoord(x, y), s + 1).r;
-    const float zzn = t.read(textureCoord(x, y), s - 1).r;
-    
-    const float ppz = t.read(textureCoord(x + 1, y + 1), s).r;
-    const float nnz = t.read(textureCoord(x - 1, y - 1), s).r;
-    
-    const float npz = t.read(textureCoord(x - 1, y + 1), s).r;
-    const float pnz = t.read(textureCoord(x + 1, y - 1), s).r;
-    
-    const float pzp = t.read(textureCoord(x + 1, y), s + 1).r;
-    const float nzp = t.read(textureCoord(x - 1, y), s + 1).r;
-    const float zpp = t.read(textureCoord(x, y + 1), s + 1).r;
-    const float znp = t.read(textureCoord(x, y - 1), s + 1).r;
-    
-    const float pzn = t.read(textureCoord(x + 1, y), s - 1).r;
-    const float nzn = t.read(textureCoord(x - 1, y), s - 1).r;
-    const float zpn = t.read(textureCoord(x, y + 1), s - 1).r;
-    const float znn = t.read(textureCoord(x, y - 1), s - 1).r;
-
-
-    // let dxx = pzz + nzz - 2 * v
-    // let dyy = zpz + znz - 2 * v
-    // let dss = zzp + zzn - 2 * v
-    const float dxx = pzz + nzz - 2 * zzz;
-    const float dyy = zpz + znz - 2 * zzz;
-    const float dss = zzp + zzn - 2 * zzz;
-
-    // let dxy = (ppz - npz - pnz + nnz) * 0.25
-    // let dxs = (pzp - nzp - pzn + nzn) * 0.25
-    // let dys = (zpp - znp - zpn + znn) * 0.25
-
-    const float dxy = (ppz - npz - pnz + nnz) * 0.25;
-    const float dxs = (pzp - nzp - pzn + nzn) * 0.25;
-    const float dys = (zpp - znp - zpn + znn) * 0.25;
-    
     return float3x3(
         float3(dxx, dxy, dxs),
         float3(dxy, dyy, dys),
@@ -165,24 +95,24 @@ float3x3 hessian3D(
     );
 }
 
+static inline bool isOnEdgeFromStencil(thread const DoGStencil& st,
+                                       float edgeThreshold) {
+    // IPOL implementation uses hxx for y axis, and hyy for x axis.
+    const float hxx = st.znz + st.zpz - 2.0f * st.zzz;
+    const float hyy = st.pzz + st.nzz - 2.0f * st.zzz;
+    const float hxy = ((st.ppz - st.npz) - (st.pnz - st.nnz)) * 0.25f;
 
-bool interpolationStep(
-    texture2d_array<float, access::read> t [[texture(0)]],
-    int x,
-    int y,
-    int scale,
-    thread float3& outAlpha
-) {
-    const float3x3 H = hessian3D(t, x, y, scale);
-    float3x3 Hi;
-    if (!invertSymmetric(H, Hi)) {
-        return false;
+    const float trace = hxx + hyy;
+    const float determinant = (hxx * hyy) - (hxy * hxy);
+    if (determinant <= 0.0f) {
+        return true;
     }
-    const float3 dD = derivatives3D(t, x, y, scale);
-    outAlpha = (-1.0f * Hi) * dD;
-    return all(isfinite(outAlpha));
-}
 
+    const float threshold =
+        ((edgeThreshold + 1.0f) * (edgeThreshold + 1.0f)) / edgeThreshold;
+    const float curvature = (trace * trace) / determinant;
+    return curvature >= threshold;
+}
 
 bool outOfBounds(int x, int y, int scale, int width, int height, int scales) {
     // Match SiftGPU: minimal border (just enough for Hessian computation).
@@ -225,9 +155,19 @@ kernel void siftInterpolate(
     }
 
     float3 alpha = float3(0);
+    DoGStencil stencil;
+    float3 dD = float3(0);
 
     for (int i = 0; i < maxIterations; ++i) {
-        if (!interpolationStep(dogTextures, x, y, scale, alpha)) {
+        stencil = loadStencil(dogTextures, x, y, scale);
+        const float3x3 H = hessianFromStencil(stencil);
+        float3x3 Hi;
+        if (!invertSymmetric(H, Hi)) {
+            return;
+        }
+        dD = derivativesFromStencil(stencil);
+        alpha = (-1.0f * Hi) * dD;
+        if (!all(isfinite(alpha))) {
             return;
         }
 
@@ -267,17 +207,17 @@ kernel void siftInterpolate(
         return;
     }
 
-    const float value = interpolateContrast(dogTextures, x, y, scale, alpha);
+    const float value = stencil.zzz + 0.5f * dot(dD, alpha);
     if (!isfinite(value)) {
         return;
     }
-        
+
     if (abs(value) <= parameters.dogThreshold) {
         return;
     }
-        
-    // Discard keypoint with high edge response
-    if (isOnEdge(dogTextures, x, y, scale, parameters.edgeThreshold)) {
+
+    // Discard keypoint with high edge response using the already-loaded slice.
+    if (isOnEdgeFromStencil(stencil, parameters.edgeThreshold)) {
         return;
     }
 

@@ -823,24 +823,39 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
       (*keypoints)[i] = FeatureKeypoint(kp.x, kp.y, kp.sigma, kp.orientation);
     }
 
-    // Normalize and quantize descriptors. The Metal extractor returns
-    // row-major [num_features x 128] floats, matching the Eigen layout.
-    FeatureDescriptorsFloatData descriptors_float =
-        Eigen::Map<const FeatureDescriptorsFloatData>(
-            metal_result.descriptors.data(), num_features, kSiftDescriptorDim);
-
+    // SIFTDescriptor.metal already outputs L2-normalized floats; quantize
+    // directly in-place without an intermediate matrix copy or redundant L2 norm.
+    descriptors->data.resize(num_features, kSiftDescriptorDim);
+    descriptors->type = FeatureExtractorType::SIFT;
     if (options_.sift->normalization ==
         SiftExtractionOptions::Normalization::L2) {
-      L2NormalizeFeatureDescriptors(&descriptors_float);
+      const Eigen::Index count =
+          static_cast<Eigen::Index>(num_features * kSiftDescriptorDim);
+      const float* src = metal_result.descriptors.data();
+      uint8_t* dst = descriptors->data.data();
+      for (Eigen::Index i = 0; i < count; ++i) {
+        dst[i] = TruncateCast<float, uint8_t>(std::round(512.0f * src[i]));
+      }
     } else if (options_.sift->normalization ==
                SiftExtractionOptions::Normalization::L1_ROOT) {
-      L1RootNormalizeFeatureDescriptors(&descriptors_float);
+      for (size_t r = 0; r < num_features; ++r) {
+        const float* row =
+            metal_result.descriptors.data() + r * kSiftDescriptorDim;
+        float l1_norm = 0.0f;
+        for (int c = 0; c < kSiftDescriptorDim; ++c) {
+          l1_norm += std::abs(row[c]);
+        }
+        const float inv_l1 = l1_norm > 0.0f ? (1.0f / l1_norm) : 0.0f;
+        uint8_t* dst_row = descriptors->data.row(r).data();
+        for (int c = 0; c < kSiftDescriptorDim; ++c) {
+          const float v =
+              l1_norm > 0.0f ? std::sqrt(row[c] * inv_l1) : row[c];
+          dst_row[c] = TruncateCast<float, uint8_t>(std::round(512.0f * v));
+        }
+      }
     } else {
       LOG(FATAL_THROW) << "Normalization type not supported";
     }
-
-    descriptors->data = FeatureDescriptorsToUnsignedByte(descriptors_float);
-    descriptors->type = FeatureExtractorType::SIFT;
 
     return true;
   }

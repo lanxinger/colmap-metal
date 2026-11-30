@@ -53,11 +53,11 @@ struct Params {
   float ref_K[4];
   float ref_inv_K[4];
   float perturbation;
-  float spatial_norm;  // 1 / (2 sigma_spatial^2)
-  float color_norm;    // 1 / (2 sigma_color^2)
+  float spatial_norm;  // log2(e) / (2 sigma_spatial^2)
+  float color_norm;    // log2(e) / (2 sigma_color^2)
   float cos_min_triangulation_angle;
-  float inv_incident_angle_sigma_sq;  // -1 / (2 sigma^2)
-  float inv_ncc_sigma_sq;             // -1 / (2 sigma^2)
+  float inv_incident_angle_sigma_sq;  // -log2(e) / (2 sigma^2)
+  float inv_ncc_sigma_sq;             // -log2(e) / (2 sigma^2)
   float ncc_norm;
   float prev_sel_prob_weight;
   float geom_consistency_regularizer;
@@ -257,13 +257,13 @@ inline float PropagateDepth(const float depth1,
   return nom / denom;
 }
 
-inline void ComputeViewingAngles(device const float* poses,
+inline void ComputeViewingAngles(constant float* poses,
                                  thread const float* point,
                                  thread const float* normal,
                                  const int image_idx,
                                  thread float* cos_triangulation_angle,
                                  thread float* cos_incident_angle) {
-  device const float* C = poses + image_idx * kNumPoseParams + 16;
+  constant float* C = poses + image_idx * kNumPoseParams + 16;
 
   // Ray from point to camera.
   const float SX[3] = {C[0] - point[0], C[1] - point[1], C[2] - point[2]};
@@ -278,7 +278,7 @@ inline void ComputeViewingAngles(device const float* poses,
   *cos_triangulation_angle = -Dot3(SX, point) * RX_inv_norm * SX_inv_norm;
 }
 
-inline void ComposeHomography(device const float* poses,
+inline void ComposeHomography(constant float* poses,
                               const int image_idx,
                               const int row,
                               const int col,
@@ -286,9 +286,9 @@ inline void ComposeHomography(device const float* poses,
                               thread const float* normal,
                               constant Params& p,
                               thread float* H) {
-  device const float* K = poses + image_idx * kNumPoseParams;
-  device const float* R = K + 4;
-  device const float* T = K + 13;
+  constant float* K = poses + image_idx * kNumPoseParams;
+  constant float* R = K + 4;
+  constant float* T = K + 13;
 
   // Distance to the plane.
   const float dist =
@@ -332,24 +332,32 @@ inline void ComposeHomography(device const float* poses,
 // Local reference image window
 ////////////////////////////////////////////////////////////////////////////////
 
+inline uchar ReadRefImageUchar(device const uchar* ref_image,
+                               const int width,
+                               const int height,
+                               const int col,
+                               const int row) {
+  // Equivalent to the border address mode of the CUDA texture.
+  if (col < 0 || row < 0 || col >= width || row >= height) {
+    return 0;
+  }
+  return ref_image[size_t(row) * width + col];
+}
+
 inline float ReadRefImage(device const uchar* ref_image,
                           const int width,
                           const int height,
                           const int col,
                           const int row) {
-  // Equivalent to the border address mode of the CUDA texture.
-  if (col < 0 || row < 0 || col >= width || row >= height) {
-    return 0.0f;
-  }
-  return float(ref_image[row * width + col]) * (1.0f / 255.0f);
+  return float(ReadRefImageUchar(ref_image, width, height, col, row)) *
+         (1.0f / 255.0f);
 }
 
-// Cache of kWindowSize rows of the reference image for a block of
+// Ring buffer of kWindowSize rows of the reference image for a block of
 // THREADS_PER_BLOCK columns, extended by one block to the left and to the
-// right. Each thread holds the columns tid, tid + THREADS_PER_BLOCK, and
-// tid + 2 * THREADS_PER_BLOCK of all rows. Moving to the next row shifts the
-// cached rows up and reads one new row.
-inline void ReadLocalRefImage(threadgroup float* data,
+// right. Moving to the next row overwrites only the oldest slot with the next
+// row, avoiding any row-shifting copy across the threadgroup buffer.
+inline void ReadLocalRefImage(threadgroup uchar* data,
                               device const uchar* ref_image,
                               const int width,
                               const int height,
@@ -361,7 +369,7 @@ inline void ReadLocalRefImage(threadgroup float* data,
       int(block_first_col) - THREADS_PER_BLOCK + int(tid);
 
   // CUDA relies on the threads of a warp executing in lockstep when the
-  // window is shifted. Make the dependency explicit.
+  // window is updated. Make the dependency explicit.
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (row == 0) {
@@ -371,35 +379,25 @@ inline void ReadLocalRefImage(threadgroup float* data,
       for (int block = 0; block < 3; ++block) {
         data[local_row * kNumLocalColumns + local_col_start +
              block * THREADS_PER_BLOCK] =
-            ReadRefImage(ref_image,
-                         width,
-                         height,
-                         global_col_start + block * THREADS_PER_BLOCK,
-                         global_row);
+            ReadRefImageUchar(ref_image,
+                              width,
+                              height,
+                              global_col_start + block * THREADS_PER_BLOCK,
+                              global_row);
       }
     }
   } else {
-    // Move rows up by one.
-    for (int local_row = 1; local_row < kWindowSize; ++local_row) {
-      for (int block = 0; block < 3; ++block) {
-        data[(local_row - 1) * kNumLocalColumns + local_col_start +
-             block * THREADS_PER_BLOCK] =
-            data[local_row * kNumLocalColumns + local_col_start +
-                 block * THREADS_PER_BLOCK];
-      }
-    }
-
-    // Read the next row into the last row.
-    const int local_row = kWindowSize - 1;
+    // Overwrite only the oldest ring slot with row + kWindowRadius.
+    const int local_row = (row - 1) % kWindowSize;
     const int global_row = row + kWindowRadius;
     for (int block = 0; block < 3; ++block) {
       data[local_row * kNumLocalColumns + local_col_start +
            block * THREADS_PER_BLOCK] =
-          ReadRefImage(ref_image,
-                       width,
-                       height,
-                       global_col_start + block * THREADS_PER_BLOCK,
-                       global_row);
+          ReadRefImageUchar(ref_image,
+                            width,
+                            height,
+                            global_col_start + block * THREADS_PER_BLOCK,
+                            global_row);
     }
   }
 
@@ -418,19 +416,25 @@ constexpr sampler kSourceImageSampler(coord::normalized,
 
 // Bilaterally weighted NCC between the reference patch and the patch in the
 // source image: 1 - NCC, clamped to [0, 2].
-inline float ComputeNCC(threadgroup const float* local_ref_image,
+inline float ComputeNCC(threadgroup const uchar* local_ref_image,
                         const uint tid,
                         const float local_ref_sum,
                         const float local_ref_squared_sum,
                         texture2d_array<float, access::sample> src_images,
                         const int src_image_idx,
-                        device const float* poses,
+                        constant float* poses,
                         const int row,
                         const int col,
                         const float depth,
                         thread const float* normal,
                         constant Params& p) {
   const float kMaxCost = 2.0f;
+  const float kMinVar = 1e-5f;
+  const float ref_color_var =
+      local_ref_squared_sum - local_ref_sum * local_ref_sum;
+  if (!(ref_color_var >= kMinVar)) {
+    return kMaxCost;
+  }
 
   float tform[9];
   ComposeHomography(poses, src_image_idx, row, col, depth, normal, p, tform);
@@ -453,12 +457,12 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
   float base_row_src = row_src;
   float base_z = z;
 
-  int ref_image_idx = THREADS_PER_BLOCK - kWindowRadius + int(tid);
-  int ref_image_base_idx = ref_image_idx;
-
+  const int col_base = THREADS_PER_BLOCK - kWindowRadius + int(tid);
+  const int center_ring_row = (row + kWindowRadius) % kWindowSize;
   const float ref_center_color =
-      local_ref_image[ref_image_idx + kWindowRadius * kNumLocalColumns +
-                      kWindowRadius];
+      float(local_ref_image[center_ring_row * kNumLocalColumns + col_base +
+                            kWindowRadius]) *
+      (1.0f / 255.0f);
 
   float src_sum = 0.0f;
   float src_squared_sum = 0.0f;
@@ -468,14 +472,19 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
   const float inv_src_width = 1.0f / float(p.src_width);
   const float inv_src_height = 1.0f / float(p.src_height);
 
+  int ring_row = row % kWindowSize;
   for (int row_offset = -kWindowRadius; row_offset <= kWindowRadius;
        row_offset += kWindowStep) {
+    const float row_spatial = -float(row_offset * row_offset) * p.spatial_norm;
+    int local_col = col_base;
     for (int col_offset = -kWindowRadius; col_offset <= kWindowRadius;
          col_offset += kWindowStep) {
       const float inv_z = 1.0f / z;
       const float norm_col_src = (inv_z * col_src + 0.5f) * inv_src_width;
       const float norm_row_src = (inv_z * row_src + 0.5f) * inv_src_height;
-      const float ref_color = local_ref_image[ref_image_idx];
+      const float ref_color =
+          float(local_ref_image[ring_row * kNumLocalColumns + local_col]) *
+          (1.0f / 255.0f);
       const float src_color = src_images
                                   .sample(kSourceImageSampler,
                                           float2(norm_col_src, norm_row_src),
@@ -484,9 +493,9 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
 
       const float color_diff = ref_center_color - ref_color;
       const float bilateral_weight =
-          exp(-float(row_offset * row_offset + col_offset * col_offset) *
-                  p.spatial_norm -
-              color_diff * color_diff * p.color_norm);
+          exp2(row_spatial -
+               float(col_offset * col_offset) * p.spatial_norm -
+               color_diff * color_diff * p.color_norm);
 
       const float bilateral_weight_src = bilateral_weight * src_color;
 
@@ -495,7 +504,7 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
       src_ref_sum += bilateral_weight_src * ref_color;
       bilateral_weight_sum += bilateral_weight;
 
-      ref_image_idx += kWindowStep;
+      local_col += kWindowStep;
 
       // Accumulate warped source coordinates per row to reduce numerical
       // errors.
@@ -504,8 +513,10 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
       z += tform_step[4];
     }
 
-    ref_image_base_idx += kWindowStep * kNumLocalColumns;
-    ref_image_idx = ref_image_base_idx;
+    ring_row += kWindowStep;
+    if (ring_row >= kWindowSize) {
+      ring_row -= kWindowSize;
+    }
 
     base_col_src += tform_step[1];
     base_row_src += tform_step[3];
@@ -525,15 +536,130 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
   src_squared_sum *= inv_bilateral_weight_sum;
   src_ref_sum *= inv_bilateral_weight_sum;
 
-  const float ref_color_var =
-      local_ref_squared_sum - local_ref_sum * local_ref_sum;
   const float src_color_var = src_squared_sum - src_sum * src_sum;
 
   // Based on Jensen's Inequality for convex functions, the variance should
   // always be larger than 0. Hence, the check below is only needed to avoid
   // numerical issues.
+  if (!(src_color_var >= kMinVar)) {
+    return kMaxCost;
+  }
+
+  const float src_ref_color_covar = src_ref_sum - local_ref_sum * src_sum;
+  const float src_ref_color_var = sqrt(ref_color_var * src_color_var);
+  const float ncc = 1.0f - src_ref_color_covar / src_ref_color_var;
+  if (!isfinite(ncc)) {
+    return kMaxCost;
+  }
+  return max(0.0f, min(kMaxCost, ncc));
+}
+
+// Direct global-memory version of ComputeNCC for the fully 3D initial cost pass.
+inline float ComputeNCCDirect(device const uchar* ref_image,
+                              const float local_ref_sum,
+                              const float local_ref_squared_sum,
+                              texture2d_array<float, access::sample> src_images,
+                              const int src_image_idx,
+                              constant float* poses,
+                              const int row,
+                              const int col,
+                              const float depth,
+                              thread const float* normal,
+                              constant Params& p) {
+  const float kMaxCost = 2.0f;
   const float kMinVar = 1e-5f;
-  if (!(ref_color_var >= kMinVar) || !(src_color_var >= kMinVar)) {
+  const float ref_color_var =
+      local_ref_squared_sum - local_ref_sum * local_ref_sum;
+  if (!(ref_color_var >= kMinVar)) {
+    return kMaxCost;
+  }
+
+  float tform[9];
+  ComposeHomography(poses, src_image_idx, row, col, depth, normal, p, tform);
+
+  const float tform_step[6] = {
+      kWindowStep * tform[0],
+      kWindowStep * tform[1],
+      kWindowStep * tform[3],
+      kWindowStep * tform[4],
+      kWindowStep * tform[6],
+      kWindowStep * tform[7],
+  };
+
+  const int row_start = row - kWindowRadius;
+  const int col_start = col - kWindowRadius;
+  float col_src = tform[0] * col_start + tform[1] * row_start + tform[2];
+  float row_src = tform[3] * col_start + tform[4] * row_start + tform[5];
+  float z = tform[6] * col_start + tform[7] * row_start + tform[8];
+  float base_col_src = col_src;
+  float base_row_src = row_src;
+  float base_z = z;
+
+  const float ref_center_color =
+      ReadRefImage(ref_image, p.width, p.height, col, row);
+
+  float src_sum = 0.0f;
+  float src_squared_sum = 0.0f;
+  float src_ref_sum = 0.0f;
+  float bilateral_weight_sum = 0.0f;
+
+  const float inv_src_width = 1.0f / float(p.src_width);
+  const float inv_src_height = 1.0f / float(p.src_height);
+
+  for (int row_offset = -kWindowRadius; row_offset <= kWindowRadius;
+       row_offset += kWindowStep) {
+    const float row_spatial = -float(row_offset * row_offset) * p.spatial_norm;
+    for (int col_offset = -kWindowRadius; col_offset <= kWindowRadius;
+         col_offset += kWindowStep) {
+      const float inv_z = 1.0f / z;
+      const float norm_col_src = (inv_z * col_src + 0.5f) * inv_src_width;
+      const float norm_row_src = (inv_z * row_src + 0.5f) * inv_src_height;
+      const float ref_color =
+          ReadRefImage(ref_image, p.width, p.height, col + col_offset, row + row_offset);
+      const float src_color = src_images
+                                  .sample(kSourceImageSampler,
+                                          float2(norm_col_src, norm_row_src),
+                                          src_image_idx)
+                                  .r;
+
+      const float color_diff = ref_center_color - ref_color;
+      const float bilateral_weight =
+          exp2(row_spatial -
+               float(col_offset * col_offset) * p.spatial_norm -
+               color_diff * color_diff * p.color_norm);
+
+      const float bilateral_weight_src = bilateral_weight * src_color;
+
+      src_sum += bilateral_weight_src;
+      src_squared_sum += bilateral_weight_src * src_color;
+      src_ref_sum += bilateral_weight_src * ref_color;
+      bilateral_weight_sum += bilateral_weight;
+
+      col_src += tform_step[0];
+      row_src += tform_step[2];
+      z += tform_step[4];
+    }
+
+    base_col_src += tform_step[1];
+    base_row_src += tform_step[3];
+    base_z += tform_step[5];
+
+    col_src = base_col_src;
+    row_src = base_row_src;
+    z = base_z;
+  }
+
+  if (!(bilateral_weight_sum > 0.0f) || !isfinite(bilateral_weight_sum)) {
+    return kMaxCost;
+  }
+
+  const float inv_bilateral_weight_sum = 1.0f / bilateral_weight_sum;
+  src_sum *= inv_bilateral_weight_sum;
+  src_squared_sum *= inv_bilateral_weight_sum;
+  src_ref_sum *= inv_bilateral_weight_sum;
+
+  const float src_color_var = src_squared_sum - src_sum * src_sum;
+  if (!(src_color_var >= kMinVar)) {
     return kMaxCost;
   }
 
@@ -548,16 +674,17 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
 
 // Reprojection error of the point of the reference image after warping it to
 // the source image, reading the source depth, and warping it back.
-inline float ComputeGeomConsistencyCost(device const float* poses,
-                                        device const float* src_depth_maps,
-                                        constant Params& p,
-                                        const float row,
-                                        const float col,
-                                        const float depth,
-                                        const int image_idx,
-                                        const float max_cost) {
-  device const float* P = poses + image_idx * kNumPoseParams + 19;
-  device const float* inv_P = poses + image_idx * kNumPoseParams + 31;
+inline float ComputeGeomConsistencyCost(
+    constant float* poses,
+    texture2d_array<float, access::read> src_depth_maps,
+    constant Params& p,
+    const float row,
+    const float col,
+    const float depth,
+    const int image_idx,
+    const float max_cost) {
+  constant float* P = poses + image_idx * kNumPoseParams + 19;
+  constant float* inv_P = poses + image_idx * kNumPoseParams + 31;
 
   float forward_point[3];
   ComputePointAtDepth(row, col, depth, p, forward_point);
@@ -583,12 +710,10 @@ inline float ComputeGeomConsistencyCost(device const float* poses,
         src_row >= -0.5f && src_row < float(p.src_height) - 0.5f)) {
     return max_cost;
   }
-  const int src_col_idx = int(floor(src_col + 0.5f));
-  const int src_row_idx = int(floor(src_row + 0.5f));
+  const uint src_col_idx = uint(floor(src_col + 0.5f));
+  const uint src_row_idx = uint(floor(src_row + 0.5f));
   const float src_depth =
-      src_depth_maps[(size_t(image_idx) * p.src_height + size_t(src_row_idx)) *
-                         p.src_width +
-                     size_t(src_col_idx)];
+      src_depth_maps.read(uint2(src_col_idx, src_row_idx), uint(image_idx)).r;
 
   // Projection outside of source image or missing source depth.
   if (!(src_depth > 0.0f) || !isfinite(src_depth)) {
@@ -629,7 +754,7 @@ inline float ComputeGeomConsistencyCost(device const float* poses,
 ////////////////////////////////////////////////////////////////////////////////
 
 inline float ComputeNCCProb(const float cost, constant Params& p) {
-  return exp(cost * cost * p.inv_ncc_sigma_sq) * p.ncc_norm;
+  return exp2(cost * cost * p.inv_ncc_sigma_sq) * p.ncc_norm;
 }
 
 inline float ComputeForwardMessage(const float cost,
@@ -691,7 +816,7 @@ inline float ComputeTriProb(const float cos_triangulation_angle,
 inline float ComputeIncProb(const float cos_incident_angle,
                             constant Params& p) {
   const float x = 1.0f - max(0.0f, cos_incident_angle);
-  return exp(x * x * p.inv_incident_angle_sigma_sq);
+  return exp2(x * x * p.inv_incident_angle_sigma_sq);
 }
 
 inline float ComputeResolutionProb(thread const float* H,
@@ -754,15 +879,16 @@ kernel void FilterRefImage(device const uchar* image [[buffer(0)]],
 
   for (int row_offset = -kWindowRadius; row_offset <= kWindowRadius;
        row_offset += kWindowStep) {
+    const float row_spatial = -float(row_offset * row_offset) * p.spatial_norm;
     for (int col_offset = -kWindowRadius; col_offset <= kWindowRadius;
          col_offset += kWindowStep) {
       const float color = ReadRefImage(
           image, p.width, p.height, col + col_offset, row + row_offset);
       const float color_diff = center_color - color;
       const float bilateral_weight =
-          exp(-float(row_offset * row_offset + col_offset * col_offset) *
-                  p.spatial_norm -
-              color_diff * color_diff * p.color_norm);
+          exp2(row_spatial -
+               float(col_offset * col_offset) * p.spatial_norm -
+               color_diff * color_diff * p.color_norm);
       color_sum += bilateral_weight * color;
       color_squared_sum += bilateral_weight * color * color;
       bilateral_weight_sum += bilateral_weight;
@@ -801,60 +927,103 @@ kernel void InitDepthAndNormalMap(device float* depth_map [[buffer(0)]],
 }
 
 // Rotate a width x height x depth map by 90 degrees in counter-clockwise
-// direction, as GpuMat::Rotate does. The output has height x width pixels.
+// direction using 16x16 shared tiles for coalesced reads and writes.
 kernel void RotateFloat(device const float* input [[buffer(0)]],
                         device float* output [[buffer(1)]],
                         constant int4& dims [[buffer(2)]],
-                        uint3 gid [[thread_position_in_grid]]) {
+                        uint3 tid [[thread_position_in_threadgroup]],
+                        uint3 tgid [[threadgroup_position_in_grid]]) {
+  threadgroup float tile[16][17];
   const int width = dims.x;
   const int height = dims.y;
-  if (int(gid.x) >= width || int(gid.y) >= height || int(gid.z) >= dims.z) {
+  if (int(tgid.z) >= dims.z) {
     return;
   }
   const size_t plane = size_t(width) * height;
-  output[gid.z * plane + size_t(width - 1 - gid.x) * height + gid.y] =
-      input[gid.z * plane + size_t(gid.y) * width + gid.x];
+  const size_t plane_offset = size_t(tgid.z) * plane;
+
+  const int in_x = int(tgid.x) * 16 + int(tid.x);
+  const int in_y = int(tgid.y) * 16 + int(tid.y);
+  if (in_x < width && in_y < height) {
+    tile[tid.y][tid.x] = input[plane_offset + size_t(in_y) * width + in_x];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int out_x = int(tgid.y) * 16 + int(tid.x);
+  const int src_x_for_write = int(tgid.x) * 16 + int(tid.y);
+  if (out_x < height && src_x_for_write < width) {
+    const int out_y = width - 1 - src_x_for_write;
+    output[plane_offset + size_t(out_y) * height + out_x] = tile[tid.x][tid.y];
+  }
 }
 
 kernel void RotateUint8(device const uchar* input [[buffer(0)]],
                         device uchar* output [[buffer(1)]],
                         constant int4& dims [[buffer(2)]],
-                        uint3 gid [[thread_position_in_grid]]) {
+                        uint3 tid [[thread_position_in_threadgroup]],
+                        uint3 tgid [[threadgroup_position_in_grid]]) {
+  threadgroup uchar tile[16][17];
   const int width = dims.x;
   const int height = dims.y;
-  if (int(gid.x) >= width || int(gid.y) >= height || int(gid.z) >= dims.z) {
+  if (int(tgid.z) >= dims.z) {
     return;
   }
   const size_t plane = size_t(width) * height;
-  output[gid.z * plane + size_t(width - 1 - gid.x) * height + gid.y] =
-      input[gid.z * plane + size_t(gid.y) * width + gid.x];
+  const size_t plane_offset = size_t(tgid.z) * plane;
+
+  const int in_x = int(tgid.x) * 16 + int(tid.x);
+  const int in_y = int(tgid.y) * 16 + int(tid.y);
+  if (in_x < width && in_y < height) {
+    tile[tid.y][tid.x] = input[plane_offset + size_t(in_y) * width + in_x];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int out_x = int(tgid.y) * 16 + int(tid.x);
+  const int src_x_for_write = int(tgid.x) * 16 + int(tid.y);
+  if (out_x < height && src_x_for_write < width) {
+    const int out_y = width - 1 - src_x_for_write;
+    output[plane_offset + size_t(out_y) * height + out_x] = tile[tid.x][tid.y];
+  }
 }
 
 // RotateNormalMap followed by the rotation of the map, fused: the normal
 // vector is rotated by 90 degrees around the z-axis and written to the
-// rotated pixel.
+// rotated pixel using a 16x16 shared tile.
 kernel void RotateNormalMap(device const float* input [[buffer(0)]],
                             device float* output [[buffer(1)]],
                             constant int4& dims [[buffer(2)]],
-                            uint2 gid [[thread_position_in_grid]]) {
+                            uint2 tid [[thread_position_in_threadgroup]],
+                            uint2 tgid [[threadgroup_position_in_grid]]) {
+  threadgroup float tile0[16][17];
+  threadgroup float tile1[16][17];
+  threadgroup float tile2[16][17];
   const int width = dims.x;
   const int height = dims.y;
-  if (int(gid.x) >= width || int(gid.y) >= height) {
-    return;
-  }
   const size_t plane = size_t(width) * height;
-  const size_t in_idx = size_t(gid.y) * width + gid.x;
-  const size_t out_idx = size_t(width - 1 - gid.x) * height + gid.y;
-  const float n0 = input[in_idx];
-  const float n1 = input[plane + in_idx];
-  const float n2 = input[2 * plane + in_idx];
-  output[out_idx] = n1;
-  output[plane + out_idx] = -n0;
-  output[2 * plane + out_idx] = n2;
+
+  const int in_x = int(tgid.x) * 16 + int(tid.x);
+  const int in_y = int(tgid.y) * 16 + int(tid.y);
+  if (in_x < width && in_y < height) {
+    const size_t in_idx = size_t(in_y) * width + in_x;
+    tile0[tid.y][tid.x] = input[in_idx];
+    tile1[tid.y][tid.x] = input[plane + in_idx];
+    tile2[tid.y][tid.x] = input[2 * plane + in_idx];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int out_x = int(tgid.y) * 16 + int(tid.x);
+  const int src_x_for_write = int(tgid.x) * 16 + int(tid.y);
+  if (out_x < height && src_x_for_write < width) {
+    const int out_y = width - 1 - src_x_for_write;
+    const size_t out_idx = size_t(out_y) * height + out_x;
+    output[out_idx] = tile1[tid.x][tid.y];
+    output[plane + out_idx] = -tile0[tid.x][tid.y];
+    output[2 * plane + out_idx] = tile2[tid.x][tid.y];
+  }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Column sweep kernels (one thread per column, rows are processed in order)
+// Initialization & column sweep kernels
 ////////////////////////////////////////////////////////////////////////////////
 
 kernel void ComputeInitialCost(device float* cost_map [[buffer(0)]],
@@ -866,48 +1035,140 @@ kernel void ComputeInitialCost(device float* cost_map [[buffer(0)]],
                                [[buffer(5)]],
                                texture2d_array<float, access::sample> src_images
                                [[texture(0)]],
-                               device const float* poses [[buffer(6)]],
+                               constant float* poses [[buffer(6)]],
                                constant Params& p [[buffer(7)]],
-                               threadgroup float* local_ref_image
-                               [[threadgroup(0)]],
-                               uint col_u [[thread_position_in_grid]],
-                               uint tid [[thread_index_in_threadgroup]],
-                               uint block [[threadgroup_position_in_grid]]) {
-  const int col = int(col_u);
+                               uint3 gid [[thread_position_in_grid]]) {
+  const int col = int(gid.x);
+  const int row = int(gid.y);
+  const int image_idx = int(gid.z);
+  if (col >= p.width || row >= p.height || image_idx >= p.num_src_images) {
+    return;
+  }
   const size_t plane = size_t(p.width) * p.height;
+  const size_t pix = size_t(row) * p.width + col;
+  const float depth = depth_map[pix];
+  const float normal[3] = {
+      normal_map[pix], normal_map[plane + pix], normal_map[2 * plane + pix]};
+  cost_map[size_t(image_idx) * plane + pix] =
+      ComputeNCCDirect(ref_image,
+                       ref_sum_image[pix],
+                       ref_squared_sum_image[pix],
+                       src_images,
+                       image_idx,
+                       poses,
+                       row,
+                       col,
+                       depth,
+                       normal,
+                       p);
+}
 
-  for (int row = 0; row < p.height; ++row) {
-    // Note that this must be executed even for pixels outside the borders,
-    // since pixels are used in the local neighborhood of the current pixel.
-    ReadLocalRefImage(local_ref_image,
-                      ref_image,
-                      p.width,
-                      p.height,
-                      row,
-                      tid,
-                      block * THREADS_PER_BLOCK);
+kernel void ComputeBackwardMessages(device float* global_workspace [[buffer(0)]],
+                                    device const float* cost_map [[buffer(1)]],
+                                    device float* sel_prob_map [[buffer(2)]],
+                                    constant Params& p [[buffer(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+  const int col = int(gid.x);
+  const int image_idx = int(gid.y);
+  const int width = p.width;
+  const int height = p.height;
+  if (col >= width || image_idx >= p.num_src_images) {
+    return;
+  }
 
-    if (col >= p.width) {
-      continue;
+  const float kUniformProb = 0.5f;
+  const size_t plane = size_t(width) * height;
+  const size_t max_dim = size_t(max(width, height));
+
+  float beta = kUniformProb;
+  for (int row = height - 1; row >= 0; --row) {
+    const size_t idx = size_t(image_idx) * plane + size_t(row) * width + col;
+    beta = ComputeBackwardMessage(cost_map[idx], beta, p);
+    sel_prob_map[idx] = beta;
+  }
+
+  // Initialize forward message in SoA layout.
+  global_workspace[size_t(image_idx) * max_dim + col] = kUniformProb;
+}
+
+inline void EvaluateDedupSamples(
+    thread const int* sampled_idxs,
+    thread const uchar* sampled_counts,
+    const int num_unique,
+    device const float* cost_map,
+    const size_t plane,
+    const size_t pix,
+    threadgroup const uchar* local_ref_image,
+    const uint tid,
+    const float local_ref_sum,
+    const float local_ref_squared_sum,
+    texture2d_array<float, access::sample> src_images,
+    texture2d_array<float, access::read> src_depth_maps,
+    constant float* poses,
+    const int row,
+    const int col,
+    thread const float* depths,
+    const thread float (*normals)[3],
+    thread const int* normal_idxs,
+    constant Params& p,
+    thread float* costs) {
+  for (int u = 0; u < num_unique; ++u) {
+    const int src_image_idx = sampled_idxs[u];
+    const float weight = float(sampled_counts[u]);
+
+    costs[0] += weight * cost_map[size_t(src_image_idx) * plane + pix];
+    for (int i = 1; i < 5; ++i) {
+      float normal[3] = {normals[normal_idxs[i]][0],
+                         normals[normal_idxs[i]][1],
+                         normals[normal_idxs[i]][2]};
+      costs[i] += weight * ComputeNCC(local_ref_image,
+                                      tid,
+                                      local_ref_sum,
+                                      local_ref_squared_sum,
+                                      src_images,
+                                      src_image_idx,
+                                      poses,
+                                      row,
+                                      col,
+                                      depths[i],
+                                      normal,
+                                      p);
     }
 
-    const size_t pix = size_t(row) * p.width + col;
-    const float depth = depth_map[pix];
-    const float normal[3] = {
-        normal_map[pix], normal_map[plane + pix], normal_map[2 * plane + pix]};
-    for (int image_idx = 0; image_idx < p.num_src_images; ++image_idx) {
-      cost_map[image_idx * plane + pix] = ComputeNCC(local_ref_image,
-                                                     tid,
-                                                     ref_sum_image[pix],
-                                                     ref_squared_sum_image[pix],
-                                                     src_images,
-                                                     image_idx,
-                                                     poses,
-                                                     row,
-                                                     col,
-                                                     depth,
-                                                     normal,
-                                                     p);
+    if (kGeomConsistencyTerm) {
+      const float reg_weight = weight * p.geom_consistency_regularizer;
+      const float g_curr = reg_weight * ComputeGeomConsistencyCost(
+                                            poses,
+                                            src_depth_maps,
+                                            p,
+                                            row,
+                                            col,
+                                            depths[0],
+                                            src_image_idx,
+                                            p.geom_consistency_max_cost);
+      const float g_prev = reg_weight * ComputeGeomConsistencyCost(
+                                            poses,
+                                            src_depth_maps,
+                                            p,
+                                            row,
+                                            col,
+                                            depths[1],
+                                            src_image_idx,
+                                            p.geom_consistency_max_cost);
+      const float g_rand = reg_weight * ComputeGeomConsistencyCost(
+                                            poses,
+                                            src_depth_maps,
+                                            p,
+                                            row,
+                                            col,
+                                            depths[2],
+                                            src_image_idx,
+                                            p.geom_consistency_max_cost);
+      costs[0] += g_curr;
+      costs[1] += g_prev;
+      costs[2] += g_rand;
+      costs[3] += g_curr;
+      costs[4] += g_rand;
     }
   }
 }
@@ -924,10 +1185,10 @@ kernel void SweepFromTopToBottom(
     device const float* ref_sum_image [[buffer(8)]],
     device const float* ref_squared_sum_image [[buffer(9)]],
     texture2d_array<float, access::sample> src_images [[texture(0)]],
-    device const float* src_depth_maps [[buffer(10)]],
-    device const float* poses [[buffer(11)]],
-    constant Params& p [[buffer(12)]],
-    threadgroup float* local_ref_image [[threadgroup(0)]],
+    texture2d_array<float, access::read> src_depth_maps [[texture(1)]],
+    constant float* poses [[buffer(10)]],
+    constant Params& p [[buffer(11)]],
+    threadgroup uchar* local_ref_image [[threadgroup(0)]],
     uint col_u [[thread_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint block [[threadgroup_position_in_grid]]) {
@@ -937,36 +1198,10 @@ kernel void SweepFromTopToBottom(
   const int num_src_images = p.num_src_images;
   const size_t plane = size_t(width) * height;
 
-  // Probability for boundary pixels.
-  const float kUniformProb = 0.5f;
-
-  const int max_dim = max(width, height);
-  device float* forward_message =
-      global_workspace + size_t(col) * num_src_images;
-  device float* sampling_probs = global_workspace +
-                                 size_t(max_dim) * num_src_images +
-                                 size_t(col) * num_src_images;
-
-  //////////////////////////////////////////////////////////////////////////////
-  // Compute backward message for all rows. Note that the backward messages are
-  // temporarily stored in the sel_prob_map and replaced row by row as the
-  // updated forward messages are computed further below.
-  //////////////////////////////////////////////////////////////////////////////
-
-  if (col < width) {
-    for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
-      // Compute backward message.
-      float beta = kUniformProb;
-      for (int row = height - 1; row >= 0; --row) {
-        const size_t idx = image_idx * plane + size_t(row) * width + col;
-        beta = ComputeBackwardMessage(cost_map[idx], beta, p);
-        sel_prob_map[idx] = beta;
-      }
-
-      // Initialize forward message.
-      forward_message[image_idx] = kUniformProb;
-    }
-  }
+  const size_t max_dim = size_t(max(width, height));
+  device float* forward_base = global_workspace + size_t(col);
+  device float* sampling_base =
+      global_workspace + size_t(num_src_images) * max_dim + size_t(col);
 
   //////////////////////////////////////////////////////////////////////////////
   // Estimate parameters for remaining rows and compute selection probabilities.
@@ -1042,8 +1277,8 @@ kernel void SweepFromTopToBottom(
     for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
       const size_t idx = image_idx * plane + pix;
       const float cost = cost_map[idx];
-      const float alpha =
-          ComputeForwardMessage(cost, forward_message[image_idx], p);
+      const float alpha = ComputeForwardMessage(
+          cost, forward_base[size_t(image_idx) * max_dim], p);
       const float beta = sel_prob_map[idx];
       const float prev_prob = prev_sel_prob_map[idx];
       const float sel_prob =
@@ -1065,35 +1300,37 @@ kernel void SweepFromTopToBottom(
           poses, image_idx, row, col, curr_depth, curr_normal, p, H);
       const float res_prob = ComputeResolutionProb(H, row, col);
 
-      sampling_probs[image_idx] = sel_prob * tri_prob * inc_prob * res_prob;
+      sampling_base[size_t(image_idx) * max_dim] =
+          sel_prob * tri_prob * inc_prob * res_prob;
     }
 
     // Transform the PDF of the sampling probabilities to a CDF.
     {
       float sum = 0.0f;
       for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
-        const float prob = sampling_probs[image_idx];
+        const float prob = sampling_base[size_t(image_idx) * max_dim];
         sum += (prob > 0.0f && isfinite(prob)) ? prob : 0.0f;
       }
       if (sum > 0.0f && isfinite(sum)) {
         const float inv_sum = 1.0f / sum;
         float cum_value = 0.0f;
         for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
-          const float prob = sampling_probs[image_idx];
+          const float prob = sampling_base[size_t(image_idx) * max_dim];
           const float valid_prob =
               (prob > 0.0f && isfinite(prob)) ? prob : 0.0f;
           cum_value += valid_prob * inv_sum;
-          sampling_probs[image_idx] = cum_value;
+          sampling_base[size_t(image_idx) * max_dim] = cum_value;
         }
       } else {
         for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
-          sampling_probs[image_idx] = 0.0f;
+          sampling_base[size_t(image_idx) * max_dim] = 0.0f;
         }
       }
     }
 
-    // Compute matching cost using Monte Carlo sampling of source images. Images
-    // with higher selection probability are more likely to be sampled.
+    // Compute matching cost using Monte Carlo sampling of source images,
+    // deduplicating repeated draws so NCC and geom consistency are evaluated
+    // once per unique sampled view (and once per distinct depth).
 
     const int kNumCosts = 5;
     float costs[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1106,12 +1343,17 @@ kernel void SweepFromTopToBottom(
         {rand_normal[0], rand_normal[1], rand_normal[2]}};
     const int normal_idxs[5] = {0, 1, 2, 2, 0};
 
+    constexpr int kMaxDedupSamples = 16;
+    int sampled_idxs[kMaxDedupSamples];
+    uchar sampled_counts[kMaxDedupSamples];
+    int num_unique = 0;
+
     for (int sample = 0; sample < p.num_samples; ++sample) {
       const float rand_prob = RandUniform(rand_state) - FLT_EPSILON;
 
       int src_image_idx = -1;
       for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
-        if (sampling_probs[image_idx] > rand_prob) {
+        if (sampling_base[size_t(image_idx) * max_dim] > rand_prob) {
           src_image_idx = image_idx;
           break;
         }
@@ -1121,47 +1363,65 @@ kernel void SweepFromTopToBottom(
         continue;
       }
 
-      costs[0] += cost_map[src_image_idx * plane + pix];
-      if (kGeomConsistencyTerm) {
-        costs[0] += p.geom_consistency_regularizer *
-                    ComputeGeomConsistencyCost(poses,
-                                               src_depth_maps,
-                                               p,
-                                               row,
-                                               col,
-                                               depths[0],
-                                               src_image_idx,
-                                               p.geom_consistency_max_cost);
+      bool found = false;
+      for (int u = 0; u < num_unique; ++u) {
+        if (sampled_idxs[u] == src_image_idx && sampled_counts[u] < 255) {
+          sampled_counts[u] += 1;
+          found = true;
+          break;
+        }
       }
-
-      for (int i = 1; i < kNumCosts; ++i) {
-        float normal[3] = {normals[normal_idxs[i]][0],
-                           normals[normal_idxs[i]][1],
-                           normals[normal_idxs[i]][2]};
-        costs[i] += ComputeNCC(local_ref_image,
+      if (!found) {
+        if (num_unique == kMaxDedupSamples) {
+          EvaluateDedupSamples(sampled_idxs,
+                               sampled_counts,
+                               num_unique,
+                               cost_map,
+                               plane,
+                               pix,
+                               local_ref_image,
                                tid,
                                local_ref_sum,
                                local_ref_squared_sum,
                                src_images,
-                               src_image_idx,
+                               src_depth_maps,
                                poses,
                                row,
                                col,
-                               depths[i],
-                               normal,
-                               p);
-        if (kGeomConsistencyTerm) {
-          costs[i] += p.geom_consistency_regularizer *
-                      ComputeGeomConsistencyCost(poses,
-                                                 src_depth_maps,
-                                                 p,
-                                                 row,
-                                                 col,
-                                                 depths[i],
-                                                 src_image_idx,
-                                                 p.geom_consistency_max_cost);
+                               depths,
+                               normals,
+                               normal_idxs,
+                               p,
+                               costs);
+          num_unique = 0;
         }
+        sampled_idxs[num_unique] = src_image_idx;
+        sampled_counts[num_unique] = 1;
+        ++num_unique;
       }
+    }
+
+    if (num_unique > 0) {
+      EvaluateDedupSamples(sampled_idxs,
+                           sampled_counts,
+                           num_unique,
+                           cost_map,
+                           plane,
+                           pix,
+                           local_ref_image,
+                           tid,
+                           local_ref_sum,
+                           local_ref_squared_sum,
+                           src_images,
+                           src_depth_maps,
+                           poses,
+                           row,
+                           col,
+                           depths,
+                           normals,
+                           normal_idxs,
+                           p,
+                           costs);
     }
 
     // Find the parameters of the minimum cost.
@@ -1211,13 +1471,13 @@ kernel void SweepFromTopToBottom(
         cost_map[idx] = cost;
       }
 
-      const float alpha =
-          ComputeForwardMessage(cost, forward_message[image_idx], p);
+      const float alpha = ComputeForwardMessage(
+          cost, forward_base[size_t(image_idx) * max_dim], p);
       const float beta = sel_prob_map[idx];
       const float prev_prob = prev_sel_prob_map[idx];
       const float prob =
           ComputeSelProb(alpha, beta, prev_prob, p.prev_sel_prob_weight);
-      forward_message[image_idx] = alpha;
+      forward_base[size_t(image_idx) * max_dim] = alpha;
       sel_prob_map[idx] = prob;
     }
 

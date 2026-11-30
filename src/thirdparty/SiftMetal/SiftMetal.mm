@@ -154,7 +154,8 @@ class SiftMetalExtractorImpl {
 
   // Pipeline encoding helpers. All dispatches of a phase share one compute
   // encoder; the encoder's serial dispatch type orders dependent dispatches.
-  void EncodeSeedTexture(id<MTLComputeCommandEncoder> enc);
+  void EncodeSeedTexture(id<MTLComputeCommandEncoder> enc,
+                         id<MTLTexture> outputTexture);
   // inputTexture is the previous octave's Gaussian array, or nil when the
   // caller has already populated this octave's Gaussian slice 0.
   void EncodeOctave(id<MTLComputeCommandEncoder> enc, Octave& oct,
@@ -209,7 +210,6 @@ class SiftMetalExtractorImpl {
   // Seed textures
   id<MTLTexture> luminosityTexture_;  // R8Unorm, input size
   id<MTLTexture> scaledTexture_;       // R32Float, seed size (2x)
-  id<MTLTexture> seedTexture_;         // R32Float, seed size (2x)
   id<MTLTexture> seedConvWorkTexture_; // R32Float, seed size, private
 
   // Seed-stage parameter buffers
@@ -347,7 +347,8 @@ class SiftMetalMatcherImpl {
              const MatchOptions& options,
              MatchGuidedGeometry guided_geometry,
              size_t keypoint_stride, const float matrix[9], float max_residual,
-             std::vector<MatchResult>* matches);
+             std::vector<MatchResult>* matches,
+             uint64_t cache_key1, uint64_t cache_key2);
 
  private:
   // Encodes one matching direction into the shared command buffer, using
@@ -364,7 +365,8 @@ class SiftMetalMatcherImpl {
                     bool reverse_guided, int direction);
 
   id<MTLBuffer> GetDescriptorBuffer(const uint8_t* descriptors,
-                                    int num_descriptors);
+                                    int num_descriptors,
+                                    uint64_t cache_key);
   id<MTLBuffer> GetKeypointBuffer(bool first_buffer,
                                   const void* keypoints,
                                   int num_keypoints,
@@ -372,6 +374,7 @@ class SiftMetalMatcherImpl {
   void EvictDescriptorBuffers();
 
   struct DescriptorBufferCacheEntry {
+    uint64_t cache_key = 0;
     const uint8_t* descriptors = nullptr;
     int num_descriptors = 0;
     size_t byte_size = 0;
@@ -383,7 +386,8 @@ class SiftMetalMatcherImpl {
   id<MTLDevice> device_;
   id<MTLCommandQueue> commandQueue_;
   id<MTLLibrary> library_;
-  id<MTLComputePipelineState> siftMatchBestPipeline_;
+  id<MTLComputePipelineState> siftMatchBestPipelines_[3][2];
+  id<MTLComputePipelineState> siftMatchBestDotSimdgroupPipeline_;
   id<MTLComputePipelineState> siftMatchBestDotParallelPipeline_;
   id<MTLBuffer> dummyKeypointBuffer_;
   struct DirectionResources {
@@ -403,6 +407,31 @@ class SiftMetalMatcherImpl {
   size_t descriptor_buffer_cache_max_bytes_ = 0;
   uint64_t descriptor_buffer_cache_tick_ = 0;
 };
+
+static id<MTLComputePipelineState> MakeSpecializedMatchPipeline(
+    id<MTLDevice> device,
+    id<MTLLibrary> library,
+    int32_t guided_geometry,
+    bool reverse_guided) {
+  MTLFunctionConstantValues* constants =
+      [[MTLFunctionConstantValues alloc] init];
+  [constants setConstantValue:&guided_geometry type:MTLDataTypeInt atIndex:0];
+  [constants setConstantValue:&reverse_guided type:MTLDataTypeBool atIndex:1];
+  NSError* error = nil;
+  id<MTLFunction> func = [library newFunctionWithName:@"siftMatchBest"
+                                       constantValues:constants
+                                                error:&error];
+  if (!func) {
+    NSLog(@"SiftMetal: Failed to specialize siftMatchBest: %@", error);
+    return nil;
+  }
+  id<MTLComputePipelineState> ps =
+      [device newComputePipelineStateWithFunction:func error:&error];
+  if (error) {
+    NSLog(@"SiftMetal: Pipeline creation error for siftMatchBest: %@", error);
+  }
+  return ps;
+}
 
 bool SiftMetalMatcherImpl::Init(const std::string& metallib_path,
                                 size_t descriptor_cache_max_bytes) {
@@ -439,51 +468,80 @@ bool SiftMetalMatcherImpl::Init(const std::string& metallib_path,
   descriptor_buffer_cache_bytes_ = 0;
   descriptor_buffer_cache_tick_ = 0;
 
-  siftMatchBestPipeline_ = MakePipeline(device_, library_, "siftMatchBest");
+  for (int mode = 1; mode <= 3; ++mode) {
+    for (int rev = 0; rev < 2; ++rev) {
+      siftMatchBestPipelines_[mode - 1][rev] =
+          MakeSpecializedMatchPipeline(device_, library_, mode, rev != 0);
+      if (!siftMatchBestPipelines_[mode - 1][rev]) {
+        return false;
+      }
+    }
+  }
   siftMatchBestDotParallelPipeline_ =
       MakePipeline(device_, library_, "siftMatchBestDotParallel");
+  siftMatchBestDotSimdgroupPipeline_ = nil;
+  if (@available(macOS 11.0, iOS 14.0, *)) {
+    if ([device_ supportsFamily:MTLGPUFamilyApple7]) {
+      id<MTLComputePipelineState> simdgroup_ps =
+          MakePipeline(device_, library_, "siftMatchBestDotSimdgroup");
+      if (simdgroup_ps && simdgroup_ps.maxTotalThreadsPerThreadgroup >= 128) {
+        siftMatchBestDotSimdgroupPipeline_ = simdgroup_ps;
+      }
+    }
+  }
   const SIFTMatcherCamRayWithJac dummy_keypoint = {};
   dummyKeypointBuffer_ =
       [device_ newBufferWithBytes:&dummy_keypoint
                            length:sizeof(dummy_keypoint)
                           options:MTLResourceStorageModeShared];
-  return siftMatchBestPipeline_ != nil &&
-         siftMatchBestDotParallelPipeline_ != nil &&
+  return siftMatchBestDotParallelPipeline_ != nil &&
          dummyKeypointBuffer_ != nil;
 }
 
 id<MTLBuffer> SiftMetalMatcherImpl::GetDescriptorBuffer(
-    const uint8_t* descriptors, int num_descriptors) {
+    const uint8_t* descriptors, int num_descriptors, uint64_t cache_key) {
   if (!descriptors || num_descriptors <= 0) {
     return nil;
   }
 
   const size_t descriptor_bytes =
       static_cast<size_t>(num_descriptors) * SIFT_MATCHER_DESCRIPTOR_DIM;
-  uint64_t content_hash = 0;
-  bool has_content_hash = false;
-  const auto get_content_hash = [&]() {
-    if (!has_content_hash) {
-      content_hash = HashDescriptorBytes(descriptors, descriptor_bytes);
-      has_content_hash = true;
-    }
-    return content_hash;
-  };
-
   ++descriptor_buffer_cache_tick_;
-  for (auto it = descriptor_buffer_cache_.begin();
-       it != descriptor_buffer_cache_.end();
-       ++it) {
-    auto& entry = *it;
-    if (entry.descriptors == descriptors &&
-        entry.num_descriptors == num_descriptors) {
-      if (entry.content_hash != get_content_hash()) {
-        descriptor_buffer_cache_bytes_ -= entry.byte_size;
-        descriptor_buffer_cache_.erase(it);
-        break;
+
+  if (cache_key != 0) {
+    for (const auto& entry : descriptor_buffer_cache_) {
+      if (entry.cache_key == cache_key &&
+          entry.num_descriptors == num_descriptors) {
+        const_cast<DescriptorBufferCacheEntry&>(entry).last_used =
+            descriptor_buffer_cache_tick_;
+        return entry.buffer;
       }
-      entry.last_used = descriptor_buffer_cache_tick_;
-      return entry.buffer;
+    }
+  } else {
+    uint64_t content_hash = 0;
+    bool has_content_hash = false;
+    const auto get_content_hash = [&]() {
+      if (!has_content_hash) {
+        content_hash = HashDescriptorBytes(descriptors, descriptor_bytes);
+        has_content_hash = true;
+      }
+      return content_hash;
+    };
+
+    for (auto it = descriptor_buffer_cache_.begin();
+         it != descriptor_buffer_cache_.end();
+         ++it) {
+      auto& entry = *it;
+      if (entry.cache_key == 0 && entry.descriptors == descriptors &&
+          entry.num_descriptors == num_descriptors) {
+        if (entry.content_hash != get_content_hash()) {
+          descriptor_buffer_cache_bytes_ -= entry.byte_size;
+          descriptor_buffer_cache_.erase(it);
+          break;
+        }
+        entry.last_used = descriptor_buffer_cache_tick_;
+        return entry.buffer;
+      }
     }
   }
 
@@ -499,11 +557,14 @@ id<MTLBuffer> SiftMetalMatcherImpl::GetDescriptorBuffer(
     return buffer;
   }
 
+  const uint64_t content_hash =
+      cache_key != 0 ? 0 : HashDescriptorBytes(descriptors, descriptor_bytes);
   descriptor_buffer_cache_.push_back(DescriptorBufferCacheEntry{
+      cache_key,
       descriptors,
       num_descriptors,
       descriptor_bytes,
-      get_content_hash(),
+      content_hash,
       descriptor_buffer_cache_tick_,
       buffer});
   descriptor_buffer_cache_bytes_ += descriptor_bytes;
@@ -573,9 +634,18 @@ bool SiftMetalMatcherImpl::EncodeOneWay(
     int direction) {
   const bool use_parallel_dot_pipeline =
       guided_geometry == MatchGuidedGeometry::NONE;
-  id<MTLComputePipelineState> pipeline =
-      use_parallel_dot_pipeline ? siftMatchBestDotParallelPipeline_
-                                : siftMatchBestPipeline_;
+  const bool use_simdgroup_dot =
+      use_parallel_dot_pipeline && siftMatchBestDotSimdgroupPipeline_ != nil;
+  id<MTLComputePipelineState> pipeline = nil;
+  if (use_simdgroup_dot) {
+    pipeline = siftMatchBestDotSimdgroupPipeline_;
+  } else if (use_parallel_dot_pipeline) {
+    pipeline = siftMatchBestDotParallelPipeline_;
+  } else {
+    pipeline =
+        siftMatchBestPipelines_[static_cast<int>(guided_geometry) - 1]
+                               [reverse_guided ? 1 : 0];
+  }
   if (!pipeline) {
     return false;
   }
@@ -621,24 +691,35 @@ bool SiftMetalMatcherImpl::EncodeOneWay(
   [encoder setComputePipelineState:pipeline];
   [encoder setBuffer:descriptors1Buffer offset:0 atIndex:0];
   [encoder setBuffer:descriptors2Buffer offset:0 atIndex:1];
-  [encoder setBuffer:keypoints1Buffer offset:0 atIndex:2];
-  [encoder setBuffer:keypoints2Buffer offset:0 atIndex:3];
+  if (!use_simdgroup_dot) {
+    [encoder setBuffer:keypoints1Buffer offset:0 atIndex:2];
+    [encoder setBuffer:keypoints2Buffer offset:0 atIndex:3];
+  }
   [encoder setBuffer:dir.paramsBuffer offset:0 atIndex:4];
   [encoder setBuffer:dir.resultsBuffer offset:0 atIndex:5];
   if (guided) {
     [encoder setBuffer:keypoints1Buffer offset:0 atIndex:6];
     [encoder setBuffer:keypoints2Buffer offset:0 atIndex:7];
   }
-  // Both kernels use the blocked threadgroup structure: one group per
-  // SIFT_MATCHER_DOT_BLOCK query descriptors.
-  const NSUInteger threadsPerThreadgroup = std::min<NSUInteger>(
-      pipeline.maxTotalThreadsPerThreadgroup, SIFT_MATCHER_DOT_THREADS);
-  const NSUInteger numBlocks =
-      (static_cast<NSUInteger>(num_descriptors1) + SIFT_MATCHER_DOT_BLOCK -
-       1) /
-      SIFT_MATCHER_DOT_BLOCK;
-  [encoder dispatchThreadgroups:MTLSizeMake(numBlocks, 1, 1)
-           threadsPerThreadgroup:MTLSizeMake(threadsPerThreadgroup, 1, 1)];
+  if (use_simdgroup_dot) {
+    constexpr NSUInteger kSimdgroupTile = 32;
+    const NSUInteger numBlocks =
+        (static_cast<NSUInteger>(num_descriptors1) + kSimdgroupTile - 1) /
+        kSimdgroupTile;
+    [encoder dispatchThreadgroups:MTLSizeMake(numBlocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  } else {
+    // Blocked threadgroup structure: one group per SIFT_MATCHER_DOT_BLOCK
+    // query descriptors.
+    const NSUInteger threadsPerThreadgroup = std::min<NSUInteger>(
+        pipeline.maxTotalThreadsPerThreadgroup, SIFT_MATCHER_DOT_THREADS);
+    const NSUInteger numBlocks =
+        (static_cast<NSUInteger>(num_descriptors1) + SIFT_MATCHER_DOT_BLOCK -
+         1) /
+        SIFT_MATCHER_DOT_BLOCK;
+    [encoder dispatchThreadgroups:MTLSizeMake(numBlocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(threadsPerThreadgroup, 1, 1)];
+  }
   return true;
 }
 
@@ -648,7 +729,8 @@ bool SiftMetalMatcherImpl::Match(
     int num_descriptors2, const void* keypoints2,
     const MatchOptions& options, MatchGuidedGeometry guided_geometry,
     size_t keypoint_stride, const float matrix[9], float max_residual,
-    std::vector<MatchResult>* matches) {
+    std::vector<MatchResult>* matches,
+    uint64_t cache_key1, uint64_t cache_key2) {
   const bool valid_guided_geometry =
       guided_geometry == MatchGuidedGeometry::NONE ||
       guided_geometry == MatchGuidedGeometry::EPIPOLAR ||
@@ -691,9 +773,9 @@ bool SiftMetalMatcherImpl::Match(
   }
 
   id<MTLBuffer> descriptors1Buffer =
-      GetDescriptorBuffer(descriptors1, num_descriptors1);
+      GetDescriptorBuffer(descriptors1, num_descriptors1, cache_key1);
   id<MTLBuffer> descriptors2Buffer =
-      GetDescriptorBuffer(descriptors2, num_descriptors2);
+      GetDescriptorBuffer(descriptors2, num_descriptors2, cache_key2);
   if (!descriptors1Buffer || !descriptors2Buffer) {
     return false;
   }
@@ -948,9 +1030,6 @@ bool SiftMetalExtractorImpl::Init(const Options& opts,
   scaledTexture_ = MakeTexture2D(device_, seed_w_, seed_h_,
                                   MTLPixelFormatR32Float,
                                   MTLStorageModePrivate);
-  seedTexture_ = MakeTexture2D(device_, seed_w_, seed_h_,
-                                MTLPixelFormatR32Float,
-                                MTLStorageModePrivate);
   seedConvWorkTexture_ = MakeTexture2D(device_, seed_w_, seed_h_,
                                         MTLPixelFormatR32Float,
                                         MTLStorageModePrivate);
@@ -972,7 +1051,7 @@ bool SiftMetalExtractorImpl::Init(const Options& opts,
       [device_ newBufferWithLength:sizeof(BilinearUpScaleParameters)
                            options:MTLResourceStorageModeShared];
 
-  if (!luminosityTexture_ || !scaledTexture_ || !seedTexture_ ||
+  if (!luminosityTexture_ || !scaledTexture_ ||
       !seedConvWorkTexture_ || !seedConvWeightsBuffer_ ||
       !seedConvParamsBuffer_ || !bilinearParamsBuffer_) {
     return false;
@@ -1038,7 +1117,6 @@ void SiftMetalExtractorImpl::SetupOctaves(int w, int h) {
 void SiftMetalExtractorImpl::ResetSizeDependentResources() {
   luminosityTexture_ = nil;
   scaledTexture_ = nil;
-  seedTexture_ = nil;
   seedConvWorkTexture_ = nil;
   octaves_.clear();
   input_w_ = 0;
@@ -1308,15 +1386,11 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
       scaledTexture_ = MakeTexture2D(device_, seed_alloc_w, seed_alloc_h,
                                       MTLPixelFormatR32Float,
                                       MTLStorageModePrivate);
-      seedTexture_ = MakeTexture2D(device_, seed_alloc_w, seed_alloc_h,
-                                    MTLPixelFormatR32Float,
-                                    MTLStorageModePrivate);
       seedConvWorkTexture_ = MakeTexture2D(device_, seed_alloc_w,
                                             seed_alloc_h,
                                             MTLPixelFormatR32Float,
                                             MTLStorageModePrivate);
-      if (!luminosityTexture_ || !scaledTexture_ || !seedTexture_ ||
-          !seedConvWorkTexture_) {
+      if (!luminosityTexture_ || !scaledTexture_ || !seedConvWorkTexture_) {
         ResetSizeDependentResources();
         return false;
       }
@@ -1342,9 +1416,9 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
                           withBytes:data
                         bytesPerRow:w];
 
-  // Phase 1: Build scale-space pyramid (DoG + extrema). All compute work is
-  // encoded into two encoders around the seed blit; the serial dispatch type
-  // orders dependent dispatches within each encoder.
+  // Phase 1: Build scale-space pyramid (DoG + extrema). Seed convolution writes
+  // directly into octave 0's Gaussian slice 0, so the entire phase runs inside
+  // a single serial compute encoder without an intermediate blit pass.
   {
     if (seed_w_ != octaves_[0].width || seed_h_ != octaves_[0].height) {
       return false;
@@ -1359,29 +1433,7 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
     if (!enc) {
       return false;
     }
-    EncodeSeedTexture(enc);
-    [enc endEncoding];
-
-    // Seed texture (2D) → first octave's Gaussian slice 0.
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    if (!blit) {
-      return false;
-    }
-    [blit copyFromTexture:seedTexture_
-              sourceSlice:0
-              sourceLevel:0
-            sourceOrigin:MTLOriginMake(0, 0, 0)
-              sourceSize:MTLSizeMake(octaves_[0].width, octaves_[0].height, 1)
-               toTexture:octaves_[0].gaussianTextures
-        destinationSlice:0
-        destinationLevel:0
-       destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-
-    enc = [cb computeCommandEncoder];
-    if (!enc) {
-      return false;
-    }
+    EncodeSeedTexture(enc, octaves_[0].gaussianTextures);
     EncodeOctave(enc, octaves_[0], nil);
     // Subsequent octaves read from previous octave's Gaussian textures.
     for (size_t i = 1; i < num_active_octaves_; ++i) {
@@ -1559,7 +1611,7 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
 // EncodeSeedTexture: upscale grayscale input + Gaussian blur.
 // ---------------------------------------------------------------------------
 void SiftMetalExtractorImpl::EncodeSeedTexture(
-    id<MTLComputeCommandEncoder> enc) {
+    id<MTLComputeCommandEncoder> enc, id<MTLTexture> outputTexture) {
   MTLSize tg = {16, 16, 1};
   MTLSize grid = {(NSUInteger)(seed_w_ + 15) / 16,
                   (NSUInteger)(seed_h_ + 15) / 16, 1};
@@ -1572,7 +1624,7 @@ void SiftMetalExtractorImpl::EncodeSeedTexture(
   [enc setBuffer:bilinearParamsBuffer_ offset:0 atIndex:0];
   [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-  // Gaussian blur scaled → seed (separable 1D convolution).
+  // Gaussian blur scaled → octave[0].gaussianTextures[0] (separable 1D convolution).
   [enc setComputePipelineState:convolutionXPipeline_];
   [enc setTexture:seedConvWorkTexture_ atIndex:0];
   [enc setTexture:scaledTexture_ atIndex:1];
@@ -1581,7 +1633,7 @@ void SiftMetalExtractorImpl::EncodeSeedTexture(
   [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
   [enc setComputePipelineState:convolutionYPipeline_];
-  [enc setTexture:seedTexture_ atIndex:0];
+  [enc setTexture:outputTexture atIndex:0];
   [enc setTexture:seedConvWorkTexture_ atIndex:1];
   [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
@@ -2007,7 +2059,9 @@ bool SiftMetalMatcher::Match(const uint8_t* descriptors1,
                              const uint8_t* descriptors2,
                              int num_descriptors2,
                              const MatchOptions& options,
-                             std::vector<MatchResult>* matches) {
+                             std::vector<MatchResult>* matches,
+                             uint64_t cache_key1,
+                             uint64_t cache_key2) {
   @autoreleasepool {
     return impl_->Match(descriptors1,
                         num_descriptors1,
@@ -2020,7 +2074,9 @@ bool SiftMetalMatcher::Match(const uint8_t* descriptors1,
                         /*keypoint_stride=*/0,
                         nullptr,
                         0.0f,
-                        matches);
+                        matches,
+                        cache_key1,
+                        cache_key2);
   }
 }
 
@@ -2034,7 +2090,9 @@ bool SiftMetalMatcher::MatchGuided(const uint8_t* descriptors1,
                                    MatchGuidedGeometry guided_geometry,
                                    const float matrix[9],
                                    float max_residual,
-                                   std::vector<MatchResult>* matches) {
+                                   std::vector<MatchResult>* matches,
+                                   uint64_t cache_key1,
+                                   uint64_t cache_key2) {
   @autoreleasepool {
     return impl_->Match(descriptors1,
                         num_descriptors1,
@@ -2047,7 +2105,9 @@ bool SiftMetalMatcher::MatchGuided(const uint8_t* descriptors1,
                         sizeof(MatchKeypoint),
                         matrix,
                         max_residual,
-                        matches);
+                        matches,
+                        cache_key1,
+                        cache_key2);
   }
 }
 
@@ -2061,7 +2121,9 @@ bool SiftMetalMatcher::MatchGuidedTangent(
     const MatchOptions& options,
     const float essential_matrix[9],
     float max_residual,
-    std::vector<MatchResult>* matches) {
+    std::vector<MatchResult>* matches,
+    uint64_t cache_key1,
+    uint64_t cache_key2) {
   @autoreleasepool {
     return impl_->Match(descriptors1,
                         num_descriptors1,
@@ -2074,7 +2136,9 @@ bool SiftMetalMatcher::MatchGuidedTangent(
                         sizeof(MatchCamRayWithJac),
                         essential_matrix,
                         max_residual,
-                        matches);
+                        matches,
+                        cache_key1,
+                        cache_key2);
   }
 }
 

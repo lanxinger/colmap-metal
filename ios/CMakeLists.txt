@@ -159,6 +159,13 @@ set_target_properties(colmap_sparse PROPERTIES
   OBJCXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
 )
+include(CheckIPOSupported)
+check_ipo_supported(RESULT colmap_ios_ipo_supported)
+if(colmap_ios_ipo_supported)
+  set_target_properties(colmap_sparse PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION ON
+  )
+endif()
 target_include_directories(colmap_sparse
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
   PRIVATE "${COLMAP_ROOT}/src"

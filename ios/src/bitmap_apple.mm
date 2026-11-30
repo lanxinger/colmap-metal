@@ -389,41 +389,132 @@ std::vector<uint8_t> RescaleAxis(const std::vector<uint8_t>& source,
   const int output_width = horizontal ? target_size : width;
   const int output_height = horizontal ? height : target_size;
   std::vector<uint8_t> output(CheckedBytes(output_width, output_height, channels));
+
+  struct TapSpan {
+    size_t offset = 0;
+    int count = 0;
+  };
+  std::vector<TapSpan> spans(static_cast<size_t>(target_size));
+  std::vector<int> tap_indices;
+  std::vector<float> tap_weights;
   const double scale = static_cast<double>(source_size) / target_size;
-  const int line_count = horizontal ? height : width;
+  const double radius = std::max(1.0, scale);
+  const bool box = filter == Bitmap::RescaleFilter::kBox;
+  tap_indices.reserve(static_cast<size_t>(target_size) *
+                      static_cast<size_t>(std::ceil(2.0 * radius) + 2));
+  tap_weights.reserve(tap_indices.capacity());
+
   for (int target = 0; target < target_size; ++target) {
     const double center = (target + 0.5) * scale - 0.5;
-    const double radius = std::max(1.0, scale);
-    const bool box = filter == Bitmap::RescaleFilter::kBox;
     const double left = target * scale;
     const double right = (target + 1) * scale;
     const int begin =
         box ? static_cast<int>(std::floor(left)) : static_cast<int>(std::floor(center - radius));
     const int end =
         box ? static_cast<int>(std::ceil(right)) : static_cast<int>(std::ceil(center + radius)) + 1;
-    std::vector<std::pair<int, double>> weights;
-    double total_weight = 0;
+    const size_t span_offset = tap_indices.size();
+    double total_weight = 0.0;
     for (int index = begin; index < end; ++index) {
       const double weight =
           box ? std::max(0.0, std::min(right, index + 1.0) - std::max(left, double(index)))
               : std::max(0.0, 1.0 - std::abs(index - center) / radius);
-      if (weight <= 0) continue;
-      weights.emplace_back(std::clamp(index, 0, source_size - 1), weight);
+      if (weight <= 0.0) continue;
+      tap_indices.push_back(std::clamp(index, 0, source_size - 1));
+      tap_weights.push_back(static_cast<float>(weight));
       total_weight += weight;
     }
-    for (int line = 0; line < line_count; ++line) {
-      for (int channel = 0; channel < channels; ++channel) {
-        double value = 0;
-        for (const auto& [index, weight] : weights) {
-          const size_t offset =
-              horizontal ? (static_cast<size_t>(line) * width + index) * channels + channel
-                         : (static_cast<size_t>(index) * width + line) * channels + channel;
-          value += source[offset] * weight;
+    const int count = static_cast<int>(tap_indices.size() - span_offset);
+    if (total_weight > 0.0) {
+      const float inv_total = static_cast<float>(1.0 / total_weight);
+      for (int k = 0; k < count; ++k) {
+        tap_weights[span_offset + k] *= inv_total;
+      }
+    }
+    spans[target] = {span_offset, count};
+  }
+
+  const size_t src_row_stride = static_cast<size_t>(width) * channels;
+  const size_t dst_row_stride = static_cast<size_t>(output_width) * channels;
+  if (horizontal) {
+    for (int y = 0; y < height; ++y) {
+      const uint8_t* src_row = source.data() + static_cast<size_t>(y) * src_row_stride;
+      uint8_t* dst_row = output.data() + static_cast<size_t>(y) * dst_row_stride;
+      for (int x = 0; x < target_size; ++x) {
+        const TapSpan span = spans[x];
+        if (channels == 1) {
+          float sum = 0.0f;
+          for (int k = 0; k < span.count; ++k) {
+            sum += src_row[tap_indices[span.offset + k]] * tap_weights[span.offset + k];
+          }
+          dst_row[x] = ByteValue(sum);
+        } else if (channels == 3) {
+          float sum0 = 0.0f;
+          float sum1 = 0.0f;
+          float sum2 = 0.0f;
+          for (int k = 0; k < span.count; ++k) {
+            const uint8_t* px = src_row + static_cast<size_t>(tap_indices[span.offset + k]) * 3;
+            const float w = tap_weights[span.offset + k];
+            sum0 += px[0] * w;
+            sum1 += px[1] * w;
+            sum2 += px[2] * w;
+          }
+          dst_row[x * 3 + 0] = ByteValue(sum0);
+          dst_row[x * 3 + 1] = ByteValue(sum1);
+          dst_row[x * 3 + 2] = ByteValue(sum2);
+        } else {
+          for (int c = 0; c < channels; ++c) {
+            float sum = 0.0f;
+            for (int k = 0; k < span.count; ++k) {
+              const size_t idx = static_cast<size_t>(tap_indices[span.offset + k]) * channels + c;
+              sum += src_row[idx] * tap_weights[span.offset + k];
+            }
+            dst_row[static_cast<size_t>(x) * channels + c] = ByteValue(sum);
+          }
         }
-        const size_t offset =
-            horizontal ? (static_cast<size_t>(line) * target_size + target) * channels + channel
-                       : (static_cast<size_t>(target) * width + line) * channels + channel;
-        output[offset] = ByteValue(value / total_weight);
+      }
+    }
+  } else {
+    for (int y = 0; y < target_size; ++y) {
+      const TapSpan span = spans[y];
+      uint8_t* dst_row = output.data() + static_cast<size_t>(y) * dst_row_stride;
+      for (int x = 0; x < width; ++x) {
+        if (channels == 1) {
+          float sum = 0.0f;
+          for (int k = 0; k < span.count; ++k) {
+            const size_t src_idx =
+                static_cast<size_t>(tap_indices[span.offset + k]) * src_row_stride + x;
+            sum += source[src_idx] * tap_weights[span.offset + k];
+          }
+          dst_row[x] = ByteValue(sum);
+        } else if (channels == 3) {
+          float sum0 = 0.0f;
+          float sum1 = 0.0f;
+          float sum2 = 0.0f;
+          const size_t col_offset = static_cast<size_t>(x) * 3;
+          for (int k = 0; k < span.count; ++k) {
+            const uint8_t* px = source.data() +
+                                static_cast<size_t>(tap_indices[span.offset + k]) * src_row_stride +
+                                col_offset;
+            const float w = tap_weights[span.offset + k];
+            sum0 += px[0] * w;
+            sum1 += px[1] * w;
+            sum2 += px[2] * w;
+          }
+          dst_row[col_offset + 0] = ByteValue(sum0);
+          dst_row[col_offset + 1] = ByteValue(sum1);
+          dst_row[col_offset + 2] = ByteValue(sum2);
+        } else {
+          for (int c = 0; c < channels; ++c) {
+            float sum = 0.0f;
+            for (int k = 0; k < span.count; ++k) {
+              const size_t src_idx =
+                  static_cast<size_t>(tap_indices[span.offset + k]) * src_row_stride +
+                  static_cast<size_t>(x) * channels + c;
+              sum += source[src_idx] * tap_weights[span.offset + k];
+            }
+            dst_row[static_cast<size_t>(x) * channels + c] = ByteValue(sum);
+          }
+        }
       }
     }
   }
@@ -642,31 +733,56 @@ bool Bitmap::Read(const std::filesystem::path& path,
       CGContextSetInterpolationQuality(context.Get(), kCGInterpolationNone);
       CGContextDrawImage(context.Get(), CGRectMake(0, 0, w, h), image.Get());
       Bitmap result(w, h, as_rgb);
-      const auto linear_table = SRGBTransferTable(true);
       const size_t num_pixels = static_cast<size_t>(w) * h;
-      for (size_t pixel = 0; pixel < num_pixels; ++pixel) {
-        const uint8_t* src = rgba.data() + pixel * 4;
-        uint8_t color[3];
-        if (is_opaque || src[3] == 255) {
-          for (int channel = 0; channel < 3; ++channel) {
-            color[channel] = linearize_colorspace ? linear_table[src[channel]] : src[channel];
-          }
-        } else if (src[3] == 0) {
-          std::fill_n(color, 3, uint8_t{0});
-        } else {
-          const int alpha = src[3];
-          for (int channel = 0; channel < 3; ++channel) {
-            // Drop alpha after recovering straight RGB. A fully transparent
-            // source pixel has no recoverable color after color-managed drawing.
-            const uint8_t straight = ByteValue(static_cast<double>(src[channel]) * 255 / alpha);
-            color[channel] = linearize_colorspace ? linear_table[straight] : straight;
-          }
-        }
+      bool converted_fast = false;
+      if (is_opaque && !linearize_colorspace) {
         if (as_rgb) {
-          std::copy_n(color, 3, result.data_.begin() + pixel * 3);
+          vImage_Buffer src_buf = {rgba.data(),
+                                   static_cast<vImagePixelCount>(h),
+                                   static_cast<vImagePixelCount>(w),
+                                   static_cast<size_t>(w) * 4};
+          vImage_Buffer dst_buf = {result.data_.data(),
+                                   static_cast<vImagePixelCount>(h),
+                                   static_cast<vImagePixelCount>(w),
+                                   static_cast<size_t>(w) * 3};
+          converted_fast =
+              vImageConvert_RGBA8888toRGB888(&src_buf, &dst_buf, kvImageNoFlags) == kvImageNoError;
         } else {
-          result.data_[pixel] =
-              static_cast<uint8_t>(.2126f * color[0] + .7152f * color[1] + .0722f * color[2] + .5f);
+          const uint8_t* src = rgba.data();
+          uint8_t* dst = result.data_.data();
+          for (size_t pixel = 0; pixel < num_pixels; ++pixel) {
+            const uint8_t* p = src + pixel * 4;
+            dst[pixel] = static_cast<uint8_t>(.2126f * p[0] + .7152f * p[1] + .0722f * p[2] + .5f);
+          }
+          converted_fast = true;
+        }
+      }
+      if (!converted_fast) {
+        const auto linear_table = SRGBTransferTable(true);
+        for (size_t pixel = 0; pixel < num_pixels; ++pixel) {
+          const uint8_t* src = rgba.data() + pixel * 4;
+          uint8_t color[3];
+          if (is_opaque || src[3] == 255) {
+            for (int channel = 0; channel < 3; ++channel) {
+              color[channel] = linearize_colorspace ? linear_table[src[channel]] : src[channel];
+            }
+          } else if (src[3] == 0) {
+            std::fill_n(color, 3, uint8_t{0});
+          } else {
+            const int alpha = src[3];
+            for (int channel = 0; channel < 3; ++channel) {
+              // Drop alpha after recovering straight RGB. A fully transparent
+              // source pixel has no recoverable color after color-managed drawing.
+              const uint8_t straight = ByteValue(static_cast<double>(src[channel]) * 255 / alpha);
+              color[channel] = linearize_colorspace ? linear_table[straight] : straight;
+            }
+          }
+          if (as_rgb) {
+            std::copy_n(color, 3, result.data_.begin() + pixel * 3);
+          } else {
+            result.data_[pixel] = static_cast<uint8_t>(
+                .2126f * color[0] + .7152f * color[1] + .0722f * color[2] + .5f);
+          }
         }
       }
       static_cast<AppleMetaData*>(result.meta_data_.get())->source_properties =

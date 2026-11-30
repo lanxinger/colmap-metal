@@ -79,6 +79,7 @@ struct Specialization {
 
 struct PipelineCache {
   std::mutex mutex;
+  std::map<uint64_t, id<MTLCommandQueue>> queues;
   std::map<uint64_t, id<MTLLibrary>> libraries;
   std::map<std::string, id<MTLComputePipelineState>> pipelines;
 };
@@ -193,6 +194,19 @@ id<MTLComputePipelineState> GetPipeline(
   return pipeline;
 }
 
+id<MTLCommandQueue> GetCommandQueue(id<MTLDevice> device) {
+  PipelineCache& cache = GetPipelineCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto it = cache.queues.find(device.registryID);
+  if (it != cache.queues.end()) {
+    return it->second;
+  }
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  THROW_CHECK(queue != nil) << "Failed to create Metal command queue";
+  cache.queues[device.registryID] = queue;
+  return queue;
+}
+
 id<MTLDevice> GetDevice(const int gpu_index) {
   if (gpu_index < 0) {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -236,7 +250,9 @@ class PatchMatchMetal::Impl {
   std::vector<int> GetConsistentImageIdxs() const;
 
  private:
-  id<MTLBuffer> NewBuffer(size_t num_bytes) const;
+  id<MTLBuffer> NewBuffer(
+      size_t num_bytes,
+      MTLResourceOptions options = MTLResourceStorageModeShared) const;
 
   void InitRefImage();
   void InitSourceImages();
@@ -253,13 +269,20 @@ class PatchMatchMetal::Impl {
                   size_t width,
                   size_t height,
                   size_t depth = 1) const;
+  void DispatchRotate(id<MTLComputeCommandEncoder> encoder,
+                      id<MTLComputePipelineState> pipeline,
+                      size_t width,
+                      size_t height,
+                      size_t depth = 1) const;
   void DispatchColumns(id<MTLComputeCommandEncoder> encoder,
                        id<MTLComputePipelineState> pipeline) const;
   void CommitAndWait(id<MTLCommandBuffer> command_buffer,
                      const std::string& label) const;
 
   // Rotate all maps by 90 degrees in counter-clockwise direction.
-  void EncodeRotate(id<MTLComputeCommandEncoder> encoder, bool rotate_mask);
+  void EncodeRotate(id<MTLComputeCommandEncoder> encoder,
+                    bool is_last_sweep,
+                    bool rotate_mask);
 
   const PatchMatchOptions options_;
   const PatchMatch::Problem problem_;
@@ -285,7 +308,7 @@ class PatchMatchMetal::Impl {
 
   // Reference and source image input data.
   id<MTLTexture> src_images_texture_ = nil;
-  id<MTLBuffer> src_depth_maps_ = nil;
+  id<MTLTexture> src_depth_maps_texture_ = nil;
 
   // Relative poses from rotated versions of reference image to source images
   // for each rotation, see PatchMatchCuda.
@@ -337,11 +360,10 @@ PatchMatchMetal::Impl::Impl(const PatchMatchOptions& options,
       << "Too many source images for Metal";
 
   device_ = GetDevice(std::stoi(options_.gpu_index));
-  queue_ = [device_ newCommandQueue];
-  THROW_CHECK(queue_ != nil);
+  queue_ = GetCommandQueue(device_);
 
   const size_t local_ref_image_bytes =
-      (2 * options_.window_radius + 1) * 3 * kThreadsPerBlock * sizeof(float);
+      (2 * options_.window_radius + 1) * 3 * kThreadsPerBlock * sizeof(uint8_t);
   THROW_CHECK_LE(local_ref_image_bytes, device_.maxThreadgroupMemoryLength)
       << "The window radius is too large for the threadgroup memory of "
       << device_.name.UTF8String;
@@ -354,20 +376,24 @@ PatchMatchMetal::Impl::Impl(const PatchMatchOptions& options,
   InitTransforms();
   InitWorkspaceMemory();
 
-  // Constant parameters for all kernels.
+  // Constant parameters for all kernels. Pre-scale exponential terms by log2(e)
+  // so kernels can evaluate single-cycle exp2().
   std::memset(&params_, 0, sizeof(params_));
+  constexpr float kLog2E = static_cast<float>(M_LOG2E);
   params_.num_src_images = problem_.src_image_idxs.size();
   params_.num_samples = options_.num_samples;
   params_.spatial_norm =
-      1.0f / (2.0f * options_.sigma_spatial * options_.sigma_spatial);
+      kLog2E / (2.0f * options_.sigma_spatial * options_.sigma_spatial);
   params_.color_norm =
-      1.0f / (2.0f * options_.sigma_color * options_.sigma_color);
+      kLog2E / (2.0f * options_.sigma_color * options_.sigma_color);
   const double kDeg2Rad = 0.0174532925199432;
   params_.cos_min_triangulation_angle =
       std::cos(options_.min_triangulation_angle * kDeg2Rad);
   params_.inv_incident_angle_sigma_sq =
-      -0.5f / (options_.incident_angle_sigma * options_.incident_angle_sigma);
-  params_.inv_ncc_sigma_sq = -0.5f / (options_.ncc_sigma * options_.ncc_sigma);
+      -0.5f * kLog2E /
+      (options_.incident_angle_sigma * options_.incident_angle_sigma);
+  params_.inv_ncc_sigma_sq =
+      -0.5f * kLog2E / (options_.ncc_sigma * options_.ncc_sigma);
   // Normalization of the likelihood function, see
   // LikelihoodComputer::ComputeNCCCostNormFactor in patch_match_cuda.cu.
   // Computed on the host, since MSL has no erf.
@@ -392,7 +418,8 @@ PatchMatchMetal::Impl::Impl(const PatchMatchOptions& options,
   rotate_normal_pipeline_ = GetPipeline(device_, "RotateNormalMap");
 }
 
-id<MTLBuffer> PatchMatchMetal::Impl::NewBuffer(const size_t num_bytes) const {
+id<MTLBuffer> PatchMatchMetal::Impl::NewBuffer(
+    const size_t num_bytes, const MTLResourceOptions options) const {
   const size_t alloc_bytes = std::max<size_t>(num_bytes, 4);
   if (@available(macOS 10.14, *)) {
     THROW_CHECK_LE(alloc_bytes, static_cast<size_t>(device_.maxBufferLength))
@@ -400,10 +427,9 @@ id<MTLBuffer> PatchMatchMetal::Impl::NewBuffer(const size_t num_bytes) const {
         << " MB) exceeds device maxBufferLength ("
         << device_.maxBufferLength / (1024.0 * 1024.0) << " MB).";
   }
-  // The contents of new buffers are zero.
-  id<MTLBuffer> buffer =
-      [device_ newBufferWithLength:alloc_bytes
-                           options:MTLResourceStorageModeShared];
+  // The contents of new shared buffers are zero.
+  id<MTLBuffer> buffer = [device_ newBufferWithLength:alloc_bytes
+                                              options:options];
   THROW_CHECK(buffer != nil)
       << "Failed to allocate " << num_bytes / (1024.0 * 1024.0)
       << " MB of Metal memory. Try reducing the image size or the number of "
@@ -420,10 +446,13 @@ void PatchMatchMetal::Impl::InitRefImage() {
   height_ = ref_height_;
 
   const size_t num_pixels = ref_width_ * ref_height_;
+  ref_image_.buffers[0] = NewBuffer(num_pixels, MTLResourceStorageModeShared);
+  ref_image_.buffers[1] = NewBuffer(num_pixels, MTLResourceStorageModePrivate);
   for (int i = 0; i < 2; ++i) {
-    ref_image_.buffers[i] = NewBuffer(num_pixels);
-    ref_sum_image_.buffers[i] = NewBuffer(num_pixels * sizeof(float));
-    ref_squared_sum_image_.buffers[i] = NewBuffer(num_pixels * sizeof(float));
+    ref_sum_image_.buffers[i] =
+        NewBuffer(num_pixels * sizeof(float), MTLResourceStorageModePrivate);
+    ref_squared_sum_image_.buffers[i] =
+        NewBuffer(num_pixels * sizeof(float), MTLResourceStorageModePrivate);
   }
   std::memcpy(ref_image_.Current().contents,
               ref_image.GetBitmap().RowMajorData().data(),
@@ -460,6 +489,19 @@ void PatchMatchMetal::Impl::InitSourceImages() {
   THROW_CHECK(src_images_texture_ != nil)
       << "Failed to allocate the Metal source image texture";
 
+  // Allocate source depth maps 2D array texture (or 1x1x1 dummy when disabled).
+  MTLTextureDescriptor* depth_descriptor = [[MTLTextureDescriptor alloc] init];
+  depth_descriptor.textureType = MTLTextureType2DArray;
+  depth_descriptor.pixelFormat = MTLPixelFormatR32Float;
+  depth_descriptor.width = options_.geom_consistency ? src_width_ : 1;
+  depth_descriptor.height = options_.geom_consistency ? src_height_ : 1;
+  depth_descriptor.arrayLength = options_.geom_consistency ? num_src_images : 1;
+  depth_descriptor.usage = MTLTextureUsageShaderRead;
+  depth_descriptor.storageMode = MTLStorageModePrivate;
+  src_depth_maps_texture_ = [device_ newTextureWithDescriptor:depth_descriptor];
+  THROW_CHECK(src_depth_maps_texture_ != nil)
+      << "Failed to allocate the Metal source depth map texture";
+
   // Use 256-byte row alignment for buffer-to-texture copies on every GPU
   // family. NewBuffer clears padding outside each image to zero.
   @autoreleasepool {
@@ -476,6 +518,28 @@ void PatchMatchMetal::Impl::InitSourceImages() {
         dest += bytes_per_row;
       }
     }
+
+    id<MTLBuffer> depth_staging = nil;
+    size_t depth_bytes_per_row = 0;
+    size_t depth_bytes_per_image = 0;
+    if (options_.geom_consistency) {
+      depth_bytes_per_row = (src_width_ * sizeof(float) + 255) / 256 * 256;
+      depth_bytes_per_image = depth_bytes_per_row * src_height_;
+      depth_staging = NewBuffer(depth_bytes_per_image * num_src_images);
+      uint8_t* depth_staging_data = static_cast<uint8_t*>(depth_staging.contents);
+      for (size_t i = 0; i < num_src_images; ++i) {
+        const DepthMap& depth_map =
+            problem_.depth_maps->at(problem_.src_image_idxs[i]);
+        uint8_t* dest = depth_staging_data + i * depth_bytes_per_image;
+        for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
+          std::memcpy(dest,
+                      depth_map.GetPtr() + r * depth_map.GetWidth(),
+                      depth_map.GetWidth() * sizeof(float));
+          dest += depth_bytes_per_row;
+        }
+      }
+    }
+
     id<MTLCommandBuffer> upload = [queue_ commandBuffer];
     id<MTLBlitCommandEncoder> blit = [upload blitCommandEncoder];
     for (size_t i = 0; i < num_src_images; ++i) {
@@ -488,29 +552,20 @@ void PatchMatchMetal::Impl::InitSourceImages() {
              destinationSlice:i
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
+      if (options_.geom_consistency) {
+        [blit copyFromBuffer:depth_staging
+                   sourceOffset:i * depth_bytes_per_image
+              sourceBytesPerRow:depth_bytes_per_row
+            sourceBytesPerImage:depth_bytes_per_image
+                     sourceSize:MTLSizeMake(src_width_, src_height_, 1)
+                      toTexture:src_depth_maps_texture_
+               destinationSlice:i
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+      }
     }
     [blit endEncoding];
     CommitAndWait(upload, "source image upload");
-  }
-
-  // Upload source depth maps to device.
-  if (options_.geom_consistency) {
-    src_depth_maps_ =
-        NewBuffer(src_width_ * src_height_ * num_src_images * sizeof(float));
-    float* dest_base = static_cast<float*>(src_depth_maps_.contents);
-    for (size_t i = 0; i < num_src_images; ++i) {
-      const DepthMap& depth_map =
-          problem_.depth_maps->at(problem_.src_image_idxs[i]);
-      float* dest = dest_base + src_width_ * src_height_ * i;
-      for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
-        std::memcpy(dest,
-                    depth_map.GetPtr() + r * depth_map.GetWidth(),
-                    depth_map.GetWidth() * sizeof(float));
-        dest += src_width_;
-      }
-    }
-  } else {
-    src_depth_maps_ = NewBuffer(sizeof(float));
   }
 }
 
@@ -614,10 +669,12 @@ void PatchMatchMetal::Impl::InitWorkspaceMemory() {
   const size_t num_src_images = problem_.src_image_idxs.size();
 
   for (int i = 0; i < 2; ++i) {
-    depth_map_.buffers[i] = NewBuffer(num_pixels * sizeof(float));
-    normal_map_.buffers[i] = NewBuffer(3 * num_pixels * sizeof(float));
-    cost_map_.buffers[i] =
-        NewBuffer(num_pixels * num_src_images * sizeof(float));
+    depth_map_.buffers[i] =
+        NewBuffer(num_pixels * sizeof(float), MTLResourceStorageModeShared);
+    normal_map_.buffers[i] =
+        NewBuffer(3 * num_pixels * sizeof(float), MTLResourceStorageModeShared);
+    cost_map_.buffers[i] = NewBuffer(num_pixels * num_src_images * sizeof(float),
+                                     MTLResourceStorageModePrivate);
   }
   if (options_.geom_consistency) {
     const DepthMap& init_depth_map =
@@ -637,22 +694,28 @@ void PatchMatchMetal::Impl::InitWorkspaceMemory() {
   // the temporary selection probabilities in the global_workspace_.
   // However, it is useful to keep the probabilities for the entire image
   // in memory, so that it can be exported.
-  sel_prob_map_ = NewBuffer(num_pixels * num_src_images * sizeof(float));
-  prev_sel_prob_map_ = NewBuffer(num_pixels * num_src_images * sizeof(float));
-  float* prev_sel_prob_data = static_cast<float*>(prev_sel_prob_map_.contents);
-  std::fill(prev_sel_prob_data,
-            prev_sel_prob_data + num_pixels * num_src_images,
-            0.5f);
+  sel_prob_map_ = NewBuffer(num_pixels * num_src_images * sizeof(float),
+                            MTLResourceStorageModePrivate);
+  prev_sel_prob_map_ = NewBuffer(num_pixels * num_src_images * sizeof(float),
+                                 MTLResourceStorageModeShared);
 
   const size_t ref_max_dim = std::max(ref_width_, ref_height_);
   global_workspace_ =
-      NewBuffer(ref_max_dim * num_src_images * 2 * sizeof(float));
+      NewBuffer(ref_max_dim * num_src_images * 2 * sizeof(float),
+                MTLResourceStorageModePrivate);
 
-  // The consistency mask is only used (and rotated) in the last sweep, if
-  // filtering is enabled. Otherwise, only a dummy is bound to the kernels.
-  for (int i = 0; i < 2; ++i) {
-    consistency_mask_.buffers[i] =
-        NewBuffer(options_.filter ? num_pixels * num_src_images : 1);
+  // The consistency mask is only written on the final sweep when filtering is
+  // enabled and rotated from buffer 0 to shared buffer 1 for CPU readback.
+  if (options_.filter) {
+    consistency_mask_.buffers[0] = NewBuffer(
+        num_pixels * num_src_images, MTLResourceStorageModePrivate);
+    consistency_mask_.buffers[1] =
+        NewBuffer(num_pixels * num_src_images, MTLResourceStorageModeShared);
+  } else {
+    for (int i = 0; i < 2; ++i) {
+      consistency_mask_.buffers[i] =
+          NewBuffer(1, MTLResourceStorageModeShared);
+    }
   }
 }
 
@@ -680,14 +743,30 @@ void PatchMatchMetal::Impl::Dispatch2D(id<MTLComputeCommandEncoder> encoder,
                                        const size_t height,
                                        const size_t depth) const {
   // One thread per element. The kernels check the bounds.
+  const NSUInteger block_width = 16;
   const NSUInteger max_height = std::max<NSUInteger>(
-      1, pipeline.maxTotalThreadsPerThreadgroup / kThreadsPerBlock);
+      1, pipeline.maxTotalThreadsPerThreadgroup / block_width);
+  const NSUInteger preferred_height = depth > 1 ? 8 : 16;
   const MTLSize block_size = MTLSizeMake(
-      kThreadsPerBlock, depth > 1 ? 1 : std::min<NSUInteger>(8, max_height), 1);
+      block_width, std::min<NSUInteger>(preferred_height, max_height), 1);
   const MTLSize grid_size =
       MTLSizeMake((width + block_size.width - 1) / block_size.width,
                   (height + block_size.height - 1) / block_size.height,
                   depth);
+  [encoder setComputePipelineState:pipeline];
+  [encoder dispatchThreadgroups:grid_size threadsPerThreadgroup:block_size];
+}
+
+void PatchMatchMetal::Impl::DispatchRotate(
+    id<MTLComputeCommandEncoder> encoder,
+    id<MTLComputePipelineState> pipeline,
+    const size_t width,
+    const size_t height,
+    const size_t depth) const {
+  THROW_CHECK_GE(pipeline.maxTotalThreadsPerThreadgroup, 256);
+  const MTLSize block_size = MTLSizeMake(16, 16, 1);
+  const MTLSize grid_size =
+      MTLSizeMake((width + 15) / 16, (height + 15) / 16, depth);
   [encoder setComputePipelineState:pipeline];
   [encoder dispatchThreadgroups:grid_size threadsPerThreadgroup:block_size];
 }
@@ -697,7 +776,7 @@ void PatchMatchMetal::Impl::DispatchColumns(
     id<MTLComputePipelineState> pipeline) const {
   // One thread per column, see ComputeCudaConfig in patch_match_cuda.cu.
   const size_t local_ref_image_bytes =
-      (2 * options_.window_radius + 1) * 3 * kThreadsPerBlock * sizeof(float);
+      (2 * options_.window_radius + 1) * 3 * kThreadsPerBlock * sizeof(uint8_t);
   [encoder setThreadgroupMemoryLength:local_ref_image_bytes atIndex:0];
   [encoder setComputePipelineState:pipeline];
   [encoder dispatchThreadgroups:MTLSizeMake((width_ + kThreadsPerBlock - 1) /
@@ -717,6 +796,7 @@ void PatchMatchMetal::Impl::CommitAndWait(id<MTLCommandBuffer> command_buffer,
 }
 
 void PatchMatchMetal::Impl::EncodeRotate(id<MTLComputeCommandEncoder> encoder,
+                                         const bool is_last_sweep,
                                          const bool rotate_mask) {
   // Padded to int4, as the kernels read an int3.
   const int dims_2d[4] = {
@@ -733,7 +813,7 @@ void PatchMatchMetal::Impl::EncodeRotate(id<MTLComputeCommandEncoder> encoder,
     [encoder setBuffer:input offset:0 atIndex:0];
     [encoder setBuffer:output offset:0 atIndex:1];
     [encoder setBytes:dims length:4 * sizeof(int) atIndex:2];
-    Dispatch2D(encoder, pipeline, dims[0], dims[1], dims[2]);
+    DispatchRotate(encoder, pipeline, dims[0], dims[1], dims[2]);
   };
 
   // Rotate depth map.
@@ -750,31 +830,35 @@ void PatchMatchMetal::Impl::EncodeRotate(id<MTLComputeCommandEncoder> encoder,
          dims_2d);
   normal_map_.Swap();
 
-  // Rotate reference image.
-  rotate(rotate_uint8_pipeline_,
-         ref_image_.Current(),
-         ref_image_.Other(),
-         dims_2d);
-  ref_image_.Swap();
-  rotate(rotate_float_pipeline_,
-         ref_sum_image_.Current(),
-         ref_sum_image_.Other(),
-         dims_2d);
-  ref_sum_image_.Swap();
-  rotate(rotate_float_pipeline_,
-         ref_squared_sum_image_.Current(),
-         ref_squared_sum_image_.Other(),
-         dims_2d);
-  ref_squared_sum_image_.Swap();
-
   // Rotate selection probability map. The result is the previous selection
-  // probability map of the next sweep.
+  // probability map of the next sweep (and is exported via GetSelProbMap).
   rotate(rotate_float_pipeline_, sel_prob_map_, prev_sel_prob_map_, dims_src);
 
-  // Rotate cost map.
-  rotate(
-      rotate_float_pipeline_, cost_map_.Current(), cost_map_.Other(), dims_src);
-  cost_map_.Swap();
+  // Reference image, summary images, and cost map are not read after the final
+  // sweep, so skip their rotations on last_sweep.
+  if (!is_last_sweep) {
+    rotate(rotate_uint8_pipeline_,
+           ref_image_.Current(),
+           ref_image_.Other(),
+           dims_2d);
+    ref_image_.Swap();
+    rotate(rotate_float_pipeline_,
+           ref_sum_image_.Current(),
+           ref_sum_image_.Other(),
+           dims_2d);
+    ref_sum_image_.Swap();
+    rotate(rotate_float_pipeline_,
+           ref_squared_sum_image_.Current(),
+           ref_squared_sum_image_.Other(),
+           dims_2d);
+    ref_squared_sum_image_.Swap();
+
+    rotate(rotate_float_pipeline_,
+           cost_map_.Current(),
+           cost_map_.Other(),
+           dims_src);
+    cost_map_.Swap();
+  }
 
   // Rotate selected image map.
   if (rotate_mask) {
@@ -796,8 +880,6 @@ void PatchMatchMetal::Impl::Run() {
 
   Timer total_timer;
   total_timer.Start();
-  Timer timer;
-  timer.Start();
 
   const bool filter_photo = options_.filter;
   const bool filter_geom = options_.filter && options_.geom_consistency;
@@ -809,6 +891,8 @@ void PatchMatchMetal::Impl::Run() {
       GetPipeline(device_, "InitDepthAndNormalMap");
   const auto initial_cost_pipeline =
       GetPipeline(device_, "ComputeInitialCost", init_spec);
+  const auto backward_messages_pipeline =
+      GetPipeline(device_, "ComputeBackwardMessages");
 
   // Sweeps before the last one do not filter.
   Specialization sweep_spec = spec_;
@@ -820,6 +904,9 @@ void PatchMatchMetal::Impl::Run() {
       GetPipeline(device_, "SweepFromTopToBottom", sweep_spec);
   const auto last_sweep_pipeline =
       GetPipeline(device_, "SweepFromTopToBottom", last_sweep_spec);
+
+  std::vector<std::pair<std::string, id<MTLCommandBuffer>>> command_buffers;
+  command_buffers.reserve(1 + static_cast<size_t>(options_.num_iterations) * 4);
 
   // Initialize the reference image statistics, the random depth and normal
   // maps (unless they are given), and the initial cost.
@@ -850,25 +937,22 @@ void PatchMatchMetal::Impl::Run() {
     [encoder setTexture:src_images_texture_ atIndex:0];
     [encoder setBuffer:poses_[0] offset:0 atIndex:6];
     SetParams(encoder, 7, 0.0f, 0.0f, 0);
-    DispatchColumns(encoder, initial_cost_pipeline);
+    Dispatch2D(encoder,
+               initial_cost_pipeline,
+               width_,
+               height_,
+               problem_.src_image_idxs.size());
     [encoder endEncoding];
-    CommitAndWait(command_buffer, "initialization");
+    [command_buffer commit];
+    command_buffers.emplace_back("initialization", command_buffer);
   }
-
-  LOG(INFO) << StringPrintf("Initialization: %.4fs", timer.ElapsedSeconds());
 
   const float total_num_steps = options_.num_iterations * 4;
 
   for (int iter = 0; iter < options_.num_iterations; ++iter) {
-    Timer iter_timer;
-    iter_timer.Start();
-
     for (int sweep = 0; sweep < 4; ++sweep) {
       @autoreleasepool {
-        Timer sweep_timer;
-        sweep_timer.Start();
-
-        // Expenentially reduce amount of perturbation during the optimization.
+        // Exponentially reduce amount of perturbation during the optimization.
         const float perturbation = 1.0f / std::pow(2.0f, iter + sweep / 4.0f);
 
         // Linearly increase the influence of previous selection probabilities.
@@ -878,11 +962,28 @@ void PatchMatchMetal::Impl::Run() {
         const bool last_sweep =
             iter == options_.num_iterations - 1 && sweep == 3;
 
-        // One command buffer per sweep, to keep the GPU time of a single
-        // command buffer short for large images.
+        // One command buffer per sweep, committed asynchronously so the GPU
+        // pipeline stays full across sweeps.
         id<MTLCommandBuffer> command_buffer = [queue_ commandBuffer];
         id<MTLComputeCommandEncoder> encoder =
             [command_buffer computeCommandEncoder];
+
+        [encoder setComputePipelineState:backward_messages_pipeline];
+        [encoder setBuffer:global_workspace_ offset:0 atIndex:0];
+        [encoder setBuffer:cost_map_.Current() offset:0 atIndex:1];
+        [encoder setBuffer:sel_prob_map_ offset:0 atIndex:2];
+        SetParams(encoder,
+                  3,
+                  perturbation,
+                  prev_sel_prob_weight,
+                  1000 + iter * 4 + sweep);
+        [encoder
+             dispatchThreadgroups:MTLSizeMake(
+                                      (width_ + kThreadsPerBlock - 1) /
+                                          kThreadsPerBlock,
+                                      problem_.src_image_idxs.size(),
+                                      1)
+            threadsPerThreadgroup:MTLSizeMake(kThreadsPerBlock, 1, 1)];
 
         [encoder setBuffer:global_workspace_ offset:0 atIndex:0];
         [encoder setBuffer:cost_map_.Current() offset:0 atIndex:1];
@@ -895,27 +996,31 @@ void PatchMatchMetal::Impl::Run() {
         [encoder setBuffer:ref_sum_image_.Current() offset:0 atIndex:8];
         [encoder setBuffer:ref_squared_sum_image_.Current() offset:0 atIndex:9];
         [encoder setTexture:src_images_texture_ atIndex:0];
-        [encoder setBuffer:src_depth_maps_ offset:0 atIndex:10];
-        [encoder setBuffer:poses_[rotation_in_half_pi_] offset:0 atIndex:11];
+        [encoder setTexture:src_depth_maps_texture_ atIndex:1];
+        [encoder setBuffer:poses_[rotation_in_half_pi_] offset:0 atIndex:10];
         SetParams(encoder,
-                  12,
+                  11,
                   perturbation,
                   prev_sel_prob_weight,
                   1000 + iter * 4 + sweep);
         DispatchColumns(encoder,
                         last_sweep ? last_sweep_pipeline : sweep_pipeline);
 
-        EncodeRotate(encoder, last_sweep && options_.filter);
+        EncodeRotate(encoder, last_sweep, last_sweep && options_.filter);
         [encoder endEncoding];
-        CommitAndWait(command_buffer, StringPrintf("sweep %d", sweep + 1));
-
-        LOG(INFO) << StringPrintf(
-            " Sweep %d: %.4fs", sweep + 1, sweep_timer.ElapsedSeconds());
+        [command_buffer commit];
+        command_buffers.emplace_back(
+            StringPrintf("iter %d sweep %d", iter + 1, sweep + 1),
+            command_buffer);
       }
     }
+  }
 
-    LOG(INFO) << StringPrintf(
-        "Iteration %d: %.4fs", iter + 1, iter_timer.ElapsedSeconds());
+  [command_buffers.back().second waitUntilCompleted];
+  for (const auto& [label, command_buffer] : command_buffers) {
+    THROW_CHECK(command_buffer.status == MTLCommandBufferStatusCompleted)
+        << "Metal command buffer failed (" << label
+        << "): " << GetErrorMessage(command_buffer.error);
   }
 
   LOG(INFO) << StringPrintf("Total: %.4fs", total_timer.ElapsedSeconds());

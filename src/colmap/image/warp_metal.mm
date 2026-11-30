@@ -8,7 +8,9 @@
 #include "colmap/util/timer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,8 +33,10 @@
 namespace colmap::internal {
 namespace {
 
-constexpr size_t kMaxRemapCacheEntries = 2;
+constexpr size_t kMaxRemapCacheEntries = 8;
 constexpr size_t kMaxRemapCacheBytes = 160 * 1024 * 1024;
+constexpr size_t kMaxWeightCacheEntries = 16;
+constexpr size_t kNumExecutionSlots = 3;
 
 bool MetalResizeDisabled() {
   // Diagnostic escape hatch for quality comparisons and driver workarounds.
@@ -52,41 +56,34 @@ struct WarpImageParameters {
   uint32_t source_height;
   uint32_t target_width;
   uint32_t target_height;
-  uint32_t channels;
-  uint32_t pixel_count;
 };
 
-struct SimpleRadialToPinholeParameters {
-  float source_focal_length;
-  float source_principal_point_x;
-  float source_principal_point_y;
-  float source_radial;
-  float target_focal_length_x;
-  float target_focal_length_y;
-  float target_principal_point_x;
-  float target_principal_point_y;
+static_assert(sizeof(WarpImageParameters) == 4 * sizeof(uint32_t));
+
+struct AnalyticToPinholeParameters {
+  float target_inv_fx;
+  float target_inv_fy;
+  float target_cx;
+  float target_cy;
+  float source_fx;
+  float source_fy;
+  float source_cx;
+  float source_cy;
+  float d[8];
+  uint32_t model_type;
 };
 
-static_assert(sizeof(SimpleRadialToPinholeParameters) == 8 * sizeof(float));
+static_assert(sizeof(AnalyticToPinholeParameters) == 17 * sizeof(float));
 
 struct ResizeImageParameters {
   uint32_t source_width;
   uint32_t source_height;
   uint32_t target_width;
   uint32_t target_height;
-  uint32_t channels;
   uint32_t radius;
-  uint32_t pixel_count;
 };
 
-struct ResizeWeightParameters {
-  uint32_t source_length;
-  uint32_t target_length;
-  uint32_t radius;
-  uint32_t weight_count;
-};
-
-static_assert(sizeof(ResizeWeightParameters) == 4 * sizeof(uint32_t));
+static_assert(sizeof(ResizeImageParameters) == 5 * sizeof(uint32_t));
 
 const char* ErrorDescription(NSError* error) {
   return error != nil && error.localizedDescription != nil
@@ -154,20 +151,156 @@ std::string RemapCacheKey(const Camera& source_camera, const Camera& scaled_targ
   return key;
 }
 
-bool CanProjectSimpleRadialToPinholeOnGpu(const Camera& source_camera,
-                                          const Camera& target_camera) {
-  if (source_camera.model_id != CameraModelId::kSimpleRadial ||
-      target_camera.model_id != CameraModelId::kPinhole ||
-      source_camera.params.size() != 4 || target_camera.params.size() != 4) {
+bool AllFiniteParams(const std::vector<double>& params) {
+  return std::all_of(
+      params.begin(), params.end(), [](double v) { return std::isfinite(v); });
+}
+
+bool TryBuildAnalyticToPinholeParams(const Camera& source_camera,
+                                    const Camera& target_camera,
+                                    AnalyticToPinholeParameters* out) {
+  if (!AllFiniteParams(source_camera.params) || !AllFiniteParams(target_camera.params)) {
     return false;
   }
-  const auto all_finite = [](const std::vector<double>& params) {
-    return std::all_of(params.begin(), params.end(), [](double v) {
-      return std::isfinite(v);
-    });
-  };
-  return all_finite(source_camera.params) && all_finite(target_camera.params) &&
-         target_camera.params[0] != 0.0 && target_camera.params[1] != 0.0;
+
+  double target_fx = 0.0;
+  double target_fy = 0.0;
+  double target_cx = 0.0;
+  double target_cy = 0.0;
+  if (target_camera.model_id == CameraModelId::kSimplePinhole) {
+    target_fx = target_camera.params[0];
+    target_fy = target_camera.params[0];
+    target_cx = target_camera.params[1];
+    target_cy = target_camera.params[2];
+  } else if (target_camera.model_id == CameraModelId::kPinhole) {
+    target_fx = target_camera.params[0];
+    target_fy = target_camera.params[1];
+    target_cx = target_camera.params[2];
+    target_cy = target_camera.params[3];
+  } else {
+    return false;
+  }
+  if (target_fx == 0.0 || target_fy == 0.0) {
+    return false;
+  }
+
+  std::memset(out, 0, sizeof(*out));
+  out->target_inv_fx = static_cast<float>(1.0 / target_fx);
+  out->target_inv_fy = static_cast<float>(1.0 / target_fy);
+  out->target_cx = static_cast<float>(target_cx);
+  out->target_cy = static_cast<float>(target_cy);
+
+  const auto& sp = source_camera.params;
+  switch (source_camera.model_id) {
+    case CameraModelId::kSimplePinhole:
+      out->model_type = 0;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[0]);
+      out->source_cx = static_cast<float>(sp[1]);
+      out->source_cy = static_cast<float>(sp[2]);
+      return true;
+    case CameraModelId::kPinhole:
+      out->model_type = 0;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[1]);
+      out->source_cx = static_cast<float>(sp[2]);
+      out->source_cy = static_cast<float>(sp[3]);
+      return true;
+    case CameraModelId::kSimpleRadial:
+      out->model_type = 1;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[0]);
+      out->source_cx = static_cast<float>(sp[1]);
+      out->source_cy = static_cast<float>(sp[2]);
+      out->d[0] = static_cast<float>(sp[3]);
+      return true;
+    case CameraModelId::kRadial:
+      out->model_type = 1;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[0]);
+      out->source_cx = static_cast<float>(sp[1]);
+      out->source_cy = static_cast<float>(sp[2]);
+      out->d[0] = static_cast<float>(sp[3]);
+      out->d[1] = static_cast<float>(sp[4]);
+      return true;
+    case CameraModelId::kOpenCV:
+      out->model_type = 2;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[1]);
+      out->source_cx = static_cast<float>(sp[2]);
+      out->source_cy = static_cast<float>(sp[3]);
+      for (int i = 0; i < 4; ++i) {
+        out->d[i] = static_cast<float>(sp[4 + i]);
+      }
+      return true;
+    case CameraModelId::kFullOpenCV:
+      out->model_type = 3;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[1]);
+      out->source_cx = static_cast<float>(sp[2]);
+      out->source_cy = static_cast<float>(sp[3]);
+      for (int i = 0; i < 8; ++i) {
+        out->d[i] = static_cast<float>(sp[4 + i]);
+      }
+      return true;
+    case CameraModelId::kSimpleFisheye:
+      out->model_type = 4;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[0]);
+      out->source_cx = static_cast<float>(sp[1]);
+      out->source_cy = static_cast<float>(sp[2]);
+      return true;
+    case CameraModelId::kFisheye:
+      out->model_type = 4;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[1]);
+      out->source_cx = static_cast<float>(sp[2]);
+      out->source_cy = static_cast<float>(sp[3]);
+      return true;
+    case CameraModelId::kSimpleRadialFisheye:
+      out->model_type = 4;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[0]);
+      out->source_cx = static_cast<float>(sp[1]);
+      out->source_cy = static_cast<float>(sp[2]);
+      out->d[0] = static_cast<float>(sp[3]);
+      return true;
+    case CameraModelId::kRadialFisheye:
+      out->model_type = 4;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[0]);
+      out->source_cx = static_cast<float>(sp[1]);
+      out->source_cy = static_cast<float>(sp[2]);
+      out->d[0] = static_cast<float>(sp[3]);
+      out->d[1] = static_cast<float>(sp[4]);
+      return true;
+    case CameraModelId::kOpenCVFisheye:
+      out->model_type = 4;
+      out->source_fx = static_cast<float>(sp[0]);
+      out->source_fy = static_cast<float>(sp[1]);
+      out->source_cx = static_cast<float>(sp[2]);
+      out->source_cy = static_cast<float>(sp[3]);
+      for (int i = 0; i < 4; ++i) {
+        out->d[i] = static_cast<float>(sp[4 + i]);
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+void Dispatch2D(id<MTLComputeCommandEncoder> encoder,
+                id<MTLComputePipelineState> pipeline,
+                const size_t width,
+                const size_t height) {
+  const NSUInteger block_w = 16;
+  const NSUInteger block_h = std::min<NSUInteger>(
+      16, std::max<NSUInteger>(1, pipeline.maxTotalThreadsPerThreadgroup / block_w));
+  const MTLSize group_size = MTLSizeMake(block_w, block_h, 1);
+  const MTLSize grid_size = MTLSizeMake(
+      (width + block_w - 1) / block_w, (height + block_h - 1) / block_h, 1);
+  [encoder setComputePipelineState:pipeline];
+  [encoder dispatchThreadgroups:grid_size threadsPerThreadgroup:group_size];
 }
 
 struct CachedRemap {
@@ -177,8 +310,57 @@ struct CachedRemap {
   uint64_t last_used = 0;
 };
 
+struct CachedWeights {
+  size_t source_length = 0;
+  size_t target_length = 0;
+  size_t radius = 0;
+  id<MTLBuffer> buffer = nil;
+  uint64_t last_used = 0;
+};
+
+struct ExecutionSlot {
+  id<MTLBuffer> input_buffer = nil;
+  size_t input_capacity = 0;
+  id<MTLBuffer> output_buffer = nil;
+  size_t output_capacity = 0;
+  id<MTLBuffer> warp_private_buffer = nil;
+  size_t warp_private_capacity = 0;
+  id<MTLBuffer> resize_intermediate_buffer = nil;
+  size_t resize_intermediate_capacity = 0;
+  id<MTLBuffer> resize_output_buffer = nil;
+  size_t resize_output_capacity = 0;
+
+  void Clear() {
+    input_buffer = nil;
+    input_capacity = 0;
+    output_buffer = nil;
+    output_capacity = 0;
+    warp_private_buffer = nil;
+    warp_private_capacity = 0;
+    resize_intermediate_buffer = nil;
+    resize_intermediate_capacity = 0;
+    resize_output_buffer = nil;
+    resize_output_capacity = 0;
+  }
+};
+
+struct PipelineSet {
+  id<MTLComputePipelineState> warp_bilinear = nil;
+  id<MTLComputePipelineState> warp_analytic = nil;
+  id<MTLComputePipelineState> resize_horiz = nil;
+  id<MTLComputePipelineState> resize_horiz_uchar = nil;
+  id<MTLComputePipelineState> resize_vert = nil;
+  id<MTLComputePipelineState> resize_vert_from_uchar = nil;
+};
+
 class MetalImageWarper {
  public:
+  MetalImageWarper() {
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      free_slots_.push_back(i);
+    }
+  }
+
   void ClearCache() {
     @autoreleasepool {
       {
@@ -187,23 +369,15 @@ class MetalImageWarper {
         remap_cache_bytes_ = 0;
       }
       {
-        std::lock_guard<std::mutex> lock(execution_mutex_);
-        input_buffer_ = nil;
-        input_capacity_ = 0;
-        output_buffer_ = nil;
-        output_capacity_ = 0;
-        resize_intermediate_buffer_ = nil;
-        resize_intermediate_capacity_ = 0;
-        resize_output_buffer_ = nil;
-        resize_output_capacity_ = 0;
-        horizontal_resize_weights_ = nil;
-        horizontal_weights_source_length_ = 0;
-        horizontal_weights_target_length_ = 0;
-        horizontal_weights_radius_ = 0;
-        vertical_resize_weights_ = nil;
-        vertical_weights_source_length_ = 0;
-        vertical_weights_target_length_ = 0;
-        vertical_weights_radius_ = 0;
+        std::lock_guard<std::mutex> lock(weight_cache_mutex_);
+        weight_cache_.clear();
+      }
+      {
+        std::unique_lock<std::mutex> lock(pool_mutex_);
+        pool_cv_.wait(lock, [this]() { return free_slots_.size() == slots_.size(); });
+        for (ExecutionSlot& slot : slots_) {
+          slot.Clear();
+        }
       }
     }
   }
@@ -216,7 +390,9 @@ class MetalImageWarper {
     @autoreleasepool {
       constexpr size_t kMaxInt =
           static_cast<size_t>(std::numeric_limits<int>::max());
-      if (options.interpolation != WarpImageOptions::Interpolation::kBilinear ||
+      const int channels_int = source_image.Channels();
+      if ((channels_int != 1 && channels_int != 3) ||
+          options.interpolation != WarpImageOptions::Interpolation::kBilinear ||
           !(options.direct_warp_min_scale >= 0.0) || source_camera.width == 0 ||
           source_camera.height == 0 || target_camera.width == 0 ||
           target_camera.height == 0 ||
@@ -252,7 +428,7 @@ class MetalImageWarper {
       size_t warp_output_num_bytes = 0;
       size_t target_pixel_count = 0;
       size_t target_num_bytes = 0;
-      const size_t channels = static_cast<size_t>(source_image.Channels());
+      const size_t channels = static_cast<size_t>(channels_int);
       if (!CheckedMultiplySize(warp_target_camera.width,
                                warp_target_camera.height,
                                &warp_pixel_count) ||
@@ -261,14 +437,13 @@ class MetalImageWarper {
           !CheckedMultiplySize(
               target_camera.width, target_camera.height, &target_pixel_count) ||
           !CheckedMultiplySize(target_pixel_count, channels, &target_num_bytes) ||
-          warp_pixel_count > std::numeric_limits<uint32_t>::max() ||
-          target_pixel_count > std::numeric_limits<uint32_t>::max() ||
           warp_output_num_bytes > kMaxInt || target_num_bytes > kMaxInt) {
         return false;
       }
 
-      const bool project_on_gpu = CanProjectSimpleRadialToPinholeOnGpu(
-          source_camera, warp_target_camera);
+      AnalyticToPinholeParameters analytic_params{};
+      const bool project_on_gpu = TryBuildAnalyticToPinholeParams(
+          source_camera, warp_target_camera, &analytic_params);
       std::shared_ptr<CachedRemap> remap;
       if (!project_on_gpu) {
         remap = GetOrCreateRemap(source_camera, warp_target_camera);
@@ -277,19 +452,45 @@ class MetalImageWarper {
         }
       }
 
+      const bool do_horiz = target_camera.width < warp_target_camera.width;
+      const bool do_vert = target_camera.height < warp_target_camera.height;
       const bool resize_with_metal =
           !warp_directly && !MetalResizeDisabled() &&
           target_camera.width <= warp_target_camera.width &&
           target_camera.height <= warp_target_camera.height &&
-          (target_camera.width != warp_target_camera.width ||
-           target_camera.height != warp_target_camera.height);
-      size_t horizontal_pixel_count = 0;
+          (do_horiz || do_vert);
+
+      std::shared_ptr<CachedWeights> horiz_weights;
+      std::shared_ptr<CachedWeights> vert_weights;
+      size_t resize_intermediate_num_bytes = 0;
       if (resize_with_metal) {
-        if (!CheckedMultiplySize(target_camera.width,
-                                 warp_target_camera.height,
-                                 &horizontal_pixel_count) ||
-            horizontal_pixel_count > std::numeric_limits<uint32_t>::max()) {
-          return false;
+        if (do_horiz) {
+          horiz_weights = GetOrCreateWeights(
+              warp_target_camera.width, target_camera.width);
+          if (!horiz_weights) {
+            return false;
+          }
+        }
+        if (do_vert) {
+          vert_weights = GetOrCreateWeights(
+              warp_target_camera.height, target_camera.height);
+          if (!vert_weights) {
+            return false;
+          }
+        }
+        if (do_horiz && do_vert) {
+          size_t intermediate_pixels = 0;
+          size_t intermediate_elements = 0;
+          if (!CheckedMultiplySize(target_camera.width,
+                                   warp_target_camera.height,
+                                   &intermediate_pixels) ||
+              !CheckedMultiplySize(
+                  intermediate_pixels, channels, &intermediate_elements) ||
+              !CheckedMultiplySize(intermediate_elements,
+                                   sizeof(float),
+                                   &resize_intermediate_num_bytes)) {
+            return false;
+          }
         }
       }
 
@@ -301,27 +502,25 @@ class MetalImageWarper {
                                          : warp_target_camera.height),
                     source_image.IsRGB());
       const size_t source_num_bytes = source_image.NumBytes();
+      const PipelineSet& pipelines =
+          channels == 1 ? pipelines_1ch_ : pipelines_3ch_;
 
       Timer gpu_timer;
       {
-        // One persistent staging pair bounds memory use when the undistortion
-        // controller calls this method concurrently from its image thread pool.
-        std::lock_guard<std::mutex> lock(execution_mutex_);
+        SlotLease lease(this);
+        ExecutionSlot& slot = slots_[lease.Index()];
         gpu_timer.Start();
-        if (!EnsureStagingBuffers(source_num_bytes, warp_output_num_bytes)) {
+
+        if (!EnsureSlotBuffers(slot,
+                               source_num_bytes,
+                               warp_output_num_bytes,
+                               resize_with_metal,
+                               resize_intermediate_num_bytes,
+                               target_num_bytes)) {
           return false;
         }
 
-        if (resize_with_metal &&
-            !EnsureResizeBuffers(warp_target_camera.width,
-                                 target_camera.width,
-                                 warp_target_camera.height,
-                                 target_camera.height,
-                                 channels)) {
-          return false;
-        }
-
-        std::memcpy(input_buffer_.contents,
+        std::memcpy(slot.input_buffer.contents,
                     source_image.RowMajorData().data(),
                     source_num_bytes);
 
@@ -337,92 +536,107 @@ class MetalImageWarper {
             static_cast<uint32_t>(source_camera.height),
             static_cast<uint32_t>(warp_target_camera.width),
             static_cast<uint32_t>(warp_target_camera.height),
-            static_cast<uint32_t>(channels),
-            static_cast<uint32_t>(warp_pixel_count),
         };
+        id<MTLBuffer> warp_dest_buffer =
+            resize_with_metal ? slot.warp_private_buffer : slot.output_buffer;
 
-        id<MTLComputePipelineState> warp_pipeline = pipeline_;
+        id<MTLComputePipelineState> warp_pipeline = nil;
         if (project_on_gpu) {
-          const SimpleRadialToPinholeParameters camera_params = {
-              static_cast<float>(source_camera.params[0]),
-              static_cast<float>(source_camera.params[1]),
-              static_cast<float>(source_camera.params[2]),
-              static_cast<float>(source_camera.params[3]),
-              static_cast<float>(warp_target_camera.params[0]),
-              static_cast<float>(warp_target_camera.params[1]),
-              static_cast<float>(warp_target_camera.params[2]),
-              static_cast<float>(warp_target_camera.params[3]),
-          };
-          warp_pipeline = simple_radial_to_pinhole_pipeline_;
-          [encoder setComputePipelineState:warp_pipeline];
-          [encoder setBuffer:input_buffer_ offset:0 atIndex:0];
-          [encoder setBuffer:output_buffer_ offset:0 atIndex:1];
+          warp_pipeline = pipelines.warp_analytic;
+          [encoder setBuffer:slot.input_buffer offset:0 atIndex:0];
+          [encoder setBuffer:warp_dest_buffer offset:0 atIndex:1];
           [encoder setBytes:&params length:sizeof(params) atIndex:2];
-          [encoder setBytes:&camera_params
-                     length:sizeof(camera_params)
+          [encoder setBytes:&analytic_params
+                     length:sizeof(analytic_params)
                     atIndex:3];
         } else {
-          [encoder setComputePipelineState:warp_pipeline];
-          [encoder setBuffer:input_buffer_ offset:0 atIndex:0];
+          warp_pipeline = pipelines.warp_bilinear;
+          [encoder setBuffer:slot.input_buffer offset:0 atIndex:0];
           [encoder setBuffer:remap->buffer offset:0 atIndex:1];
-          [encoder setBuffer:output_buffer_ offset:0 atIndex:2];
+          [encoder setBuffer:warp_dest_buffer offset:0 atIndex:2];
           [encoder setBytes:&params length:sizeof(params) atIndex:3];
         }
-
-        const NSUInteger thread_width = std::min<NSUInteger>(
-            warp_pipeline.maxTotalThreadsPerThreadgroup, 256);
-        [encoder dispatchThreads:MTLSizeMake(warp_pixel_count, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(thread_width, 1, 1)];
-        [encoder endEncoding];
+        Dispatch2D(encoder,
+                   warp_pipeline,
+                   warp_target_camera.width,
+                   warp_target_camera.height);
 
         if (resize_with_metal) {
-          const ResizeImageParameters horizontal_params = {
-              static_cast<uint32_t>(warp_target_camera.width),
-              static_cast<uint32_t>(warp_target_camera.height),
-              static_cast<uint32_t>(target_camera.width),
-              static_cast<uint32_t>(target_camera.height),
-              static_cast<uint32_t>(channels),
-              static_cast<uint32_t>(horizontal_weights_radius_),
-              static_cast<uint32_t>(horizontal_pixel_count),
-          };
-          encoder = [command_buffer computeCommandEncoder];
-          if (!encoder) {
-            return false;
-          }
-          [encoder setComputePipelineState:resize_horizontal_pipeline_];
-          [encoder setBuffer:output_buffer_ offset:0 atIndex:0];
-          [encoder setBuffer:resize_intermediate_buffer_ offset:0 atIndex:1];
-          [encoder setBuffer:horizontal_resize_weights_ offset:0 atIndex:2];
-          [encoder setBytes:&horizontal_params
-                     length:sizeof(horizontal_params)
-                    atIndex:3];
-          const NSUInteger horizontal_thread_width = std::min<NSUInteger>(
-              resize_horizontal_pipeline_.maxTotalThreadsPerThreadgroup, 256);
-          [encoder dispatchThreads:MTLSizeMake(horizontal_pixel_count, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(horizontal_thread_width, 1, 1)];
-          [encoder endEncoding];
+          if (do_horiz && do_vert) {
+            const ResizeImageParameters horizontal_params = {
+                static_cast<uint32_t>(warp_target_camera.width),
+                static_cast<uint32_t>(warp_target_camera.height),
+                static_cast<uint32_t>(target_camera.width),
+                static_cast<uint32_t>(target_camera.height),
+                static_cast<uint32_t>(horiz_weights->radius),
+            };
+            [encoder setBuffer:slot.warp_private_buffer offset:0 atIndex:0];
+            [encoder setBuffer:slot.resize_intermediate_buffer
+                        offset:0
+                       atIndex:1];
+            [encoder setBuffer:horiz_weights->buffer offset:0 atIndex:2];
+            [encoder setBytes:&horizontal_params
+                       length:sizeof(horizontal_params)
+                      atIndex:3];
+            Dispatch2D(encoder,
+                       pipelines.resize_horiz,
+                       target_camera.width,
+                       warp_target_camera.height);
 
-          ResizeImageParameters vertical_params = horizontal_params;
-          vertical_params.radius = static_cast<uint32_t>(vertical_weights_radius_);
-          vertical_params.pixel_count = static_cast<uint32_t>(target_pixel_count);
-          encoder = [command_buffer computeCommandEncoder];
-          if (!encoder) {
-            return false;
+            ResizeImageParameters vertical_params = horizontal_params;
+            vertical_params.radius = static_cast<uint32_t>(vert_weights->radius);
+            [encoder setBuffer:slot.resize_intermediate_buffer
+                        offset:0
+                       atIndex:0];
+            [encoder setBuffer:slot.resize_output_buffer offset:0 atIndex:1];
+            [encoder setBuffer:vert_weights->buffer offset:0 atIndex:2];
+            [encoder setBytes:&vertical_params
+                       length:sizeof(vertical_params)
+                      atIndex:3];
+            Dispatch2D(encoder,
+                       pipelines.resize_vert,
+                       target_camera.width,
+                       target_camera.height);
+          } else if (do_horiz) {
+            const ResizeImageParameters horizontal_params = {
+                static_cast<uint32_t>(warp_target_camera.width),
+                static_cast<uint32_t>(warp_target_camera.height),
+                static_cast<uint32_t>(target_camera.width),
+                static_cast<uint32_t>(target_camera.height),
+                static_cast<uint32_t>(horiz_weights->radius),
+            };
+            [encoder setBuffer:slot.warp_private_buffer offset:0 atIndex:0];
+            [encoder setBuffer:slot.resize_output_buffer offset:0 atIndex:1];
+            [encoder setBuffer:horiz_weights->buffer offset:0 atIndex:2];
+            [encoder setBytes:&horizontal_params
+                       length:sizeof(horizontal_params)
+                      atIndex:3];
+            Dispatch2D(encoder,
+                       pipelines.resize_horiz_uchar,
+                       target_camera.width,
+                       warp_target_camera.height);
+          } else {
+            const ResizeImageParameters vertical_params = {
+                static_cast<uint32_t>(warp_target_camera.width),
+                static_cast<uint32_t>(warp_target_camera.height),
+                static_cast<uint32_t>(target_camera.width),
+                static_cast<uint32_t>(target_camera.height),
+                static_cast<uint32_t>(vert_weights->radius),
+            };
+            [encoder setBuffer:slot.warp_private_buffer offset:0 atIndex:0];
+            [encoder setBuffer:slot.resize_output_buffer offset:0 atIndex:1];
+            [encoder setBuffer:vert_weights->buffer offset:0 atIndex:2];
+            [encoder setBytes:&vertical_params
+                       length:sizeof(vertical_params)
+                      atIndex:3];
+            Dispatch2D(encoder,
+                       pipelines.resize_vert_from_uchar,
+                       target_camera.width,
+                       target_camera.height);
           }
-          [encoder setComputePipelineState:resize_vertical_pipeline_];
-          [encoder setBuffer:resize_intermediate_buffer_ offset:0 atIndex:0];
-          [encoder setBuffer:resize_output_buffer_ offset:0 atIndex:1];
-          [encoder setBuffer:vertical_resize_weights_ offset:0 atIndex:2];
-          [encoder setBytes:&vertical_params
-                     length:sizeof(vertical_params)
-                    atIndex:3];
-          const NSUInteger vertical_thread_width = std::min<NSUInteger>(
-              resize_vertical_pipeline_.maxTotalThreadsPerThreadgroup, 256);
-          [encoder dispatchThreads:MTLSizeMake(target_pixel_count, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(vertical_thread_width, 1, 1)];
-          [encoder endEncoding];
         }
 
+        [encoder endEncoding];
         [command_buffer commit];
         [command_buffer waitUntilCompleted];
         if (command_buffer.status != MTLCommandBufferStatusCompleted) {
@@ -432,7 +646,7 @@ class MetalImageWarper {
         }
 
         const id<MTLBuffer> result_buffer =
-            resize_with_metal ? resize_output_buffer_ : output_buffer_;
+            resize_with_metal ? slot.resize_output_buffer : slot.output_buffer;
         std::memcpy(
             result.RowMajorData().data(), result_buffer.contents, result.NumBytes());
       }
@@ -456,6 +670,72 @@ class MetalImageWarper {
   }
 
  private:
+  class SlotLease {
+   public:
+    explicit SlotLease(MetalImageWarper* owner) : owner_(owner) {
+      std::unique_lock<std::mutex> lock(owner_->pool_mutex_);
+      owner_->pool_cv_.wait(
+          lock, [this]() { return !owner_->free_slots_.empty(); });
+      index_ = owner_->free_slots_.back();
+      owner_->free_slots_.pop_back();
+    }
+    ~SlotLease() {
+      std::lock_guard<std::mutex> lock(owner_->pool_mutex_);
+      owner_->free_slots_.push_back(index_);
+      owner_->pool_cv_.notify_one();
+    }
+    SlotLease(const SlotLease&) = delete;
+    SlotLease& operator=(const SlotLease&) = delete;
+    size_t Index() const { return index_; }
+
+   private:
+    MetalImageWarper* owner_;
+    size_t index_ = 0;
+  };
+
+  bool CreatePipeline(NSString* name,
+                      MTLFunctionConstantValues* constants,
+                      id<MTLComputePipelineState> __strong* out) {
+    NSError* error = nil;
+    id<MTLFunction> function = [library_ newFunctionWithName:name
+                                              constantValues:constants
+                                                       error:&error];
+    if (!function) {
+      LOG(ERROR) << "Metal function " << name.UTF8String
+                 << " missing: " << ErrorDescription(error);
+      return false;
+    }
+    id<MTLComputePipelineState> pipeline =
+        [device_ newComputePipelineStateWithFunction:function error:&error];
+    if (!pipeline) {
+      LOG(ERROR) << "Failed to create Metal pipeline " << name.UTF8String
+                 << ": " << ErrorDescription(error);
+      return false;
+    }
+    *out = pipeline;
+    return true;
+  }
+
+  bool CreatePipelineSet(uint32_t channels, PipelineSet* set) {
+    MTLFunctionConstantValues* constants =
+        [[MTLFunctionConstantValues alloc] init];
+    [constants setConstantValue:&channels type:MTLDataTypeUInt atIndex:0];
+    return CreatePipeline(@"warpImageBilinear", constants, &set->warp_bilinear) &&
+           CreatePipeline(@"warpImageAnalyticToPinhole",
+                          constants,
+                          &set->warp_analytic) &&
+           CreatePipeline(
+               @"resizeTriangleHorizontal", constants, &set->resize_horiz) &&
+           CreatePipeline(@"resizeTriangleHorizontalToUchar",
+                          constants,
+                          &set->resize_horiz_uchar) &&
+           CreatePipeline(
+               @"resizeTriangleVertical", constants, &set->resize_vert) &&
+           CreatePipeline(@"resizeTriangleVerticalFromUchar",
+                          constants,
+                          &set->resize_vert_from_uchar);
+  }
+
   bool Initialize() {
     std::call_once(initialize_once_, [this]() {
       @autoreleasepool {
@@ -474,7 +754,8 @@ class MetalImageWarper {
           if (![file_manager fileExistsAtPath:library_path]) {
             continue;
           }
-          library_ = [device_ newLibraryWithURL:[NSURL fileURLWithPath:library_path] error:&error];
+          library_ = [device_ newLibraryWithURL:[NSURL fileURLWithPath:library_path]
+                                          error:&error];
           if (library_) {
             break;
           }
@@ -488,67 +769,8 @@ class MetalImageWarper {
           return;
         }
 
-        id<MTLFunction> function = [library_ newFunctionWithName:@"warpImageBilinear"];
-        if (!function) {
-          LOG(ERROR) << "Metal image warp function is missing";
-          return;
-        }
-        pipeline_ = [device_ newComputePipelineStateWithFunction:function error:&error];
-        if (!pipeline_) {
-          LOG(ERROR) << "Failed to create Metal image warp pipeline: "
-                     << ErrorDescription(error);
-          return;
-        }
-
-        function = [library_ newFunctionWithName:@"warpImageSimpleRadialToPinhole"];
-        if (!function) {
-          LOG(ERROR) << "Metal simple-radial image warp function is missing";
-          return;
-        }
-        simple_radial_to_pinhole_pipeline_ = [device_ newComputePipelineStateWithFunction:function
-                                                                                    error:&error];
-        if (!simple_radial_to_pinhole_pipeline_) {
-          LOG(ERROR) << "Failed to create Metal simple-radial image warp pipeline: "
-                     << ErrorDescription(error);
-          return;
-        }
-
-        function = [library_ newFunctionWithName:@"buildTriangleWeights"];
-        if (!function) {
-          LOG(ERROR) << "Metal resize weight function is missing";
-          return;
-        }
-        resize_weight_pipeline_ = [device_ newComputePipelineStateWithFunction:function
-                                                                         error:&error];
-        if (!resize_weight_pipeline_) {
-          LOG(ERROR) << "Failed to create Metal resize weight pipeline: "
-                     << ErrorDescription(error);
-          return;
-        }
-
-        function = [library_ newFunctionWithName:@"resizeTriangleHorizontal"];
-        if (!function) {
-          LOG(ERROR) << "Metal horizontal resize function is missing";
-          return;
-        }
-        resize_horizontal_pipeline_ = [device_ newComputePipelineStateWithFunction:function
-                                                                             error:&error];
-        if (!resize_horizontal_pipeline_) {
-          LOG(ERROR) << "Failed to create Metal horizontal resize pipeline: "
-                     << ErrorDescription(error);
-          return;
-        }
-
-        function = [library_ newFunctionWithName:@"resizeTriangleVertical"];
-        if (!function) {
-          LOG(ERROR) << "Metal vertical resize function is missing";
-          return;
-        }
-        resize_vertical_pipeline_ = [device_ newComputePipelineStateWithFunction:function
-                                                                           error:&error];
-        if (!resize_vertical_pipeline_) {
-          LOG(ERROR) << "Failed to create Metal vertical resize pipeline: "
-                     << ErrorDescription(error);
+        if (!CreatePipelineSet(1, &pipelines_1ch_) ||
+            !CreatePipelineSet(3, &pipelines_3ch_)) {
           return;
         }
         initialized_ = true;
@@ -626,7 +848,9 @@ class MetalImageWarper {
              (remap_cache_.size() >= kMaxRemapCacheEntries ||
               remap_cache_bytes_ + num_bytes > kMaxRemapCacheBytes)) {
         const auto oldest = std::min_element(
-            remap_cache_.begin(), remap_cache_.end(), [](const auto& lhs, const auto& rhs) {
+            remap_cache_.begin(),
+            remap_cache_.end(),
+            [](const auto& lhs, const auto& rhs) {
               return lhs->last_used < rhs->last_used;
             });
         remap_cache_bytes_ -= (*oldest)->num_bytes;
@@ -642,146 +866,152 @@ class MetalImageWarper {
     return entry;
   }
 
-  bool EnsureStagingBuffers(const size_t input_num_bytes,
-                            const size_t output_num_bytes) {
-    if (input_capacity_ < input_num_bytes) {
-      input_buffer_ = [device_ newBufferWithLength:input_num_bytes
-                                           options:MTLResourceStorageModeShared];
-      if (!input_buffer_) {
-        input_capacity_ = 0;
-        return false;
+  std::shared_ptr<CachedWeights> GetOrCreateWeights(const size_t source_length,
+                                                    const size_t target_length) {
+    {
+      std::lock_guard<std::mutex> lock(weight_cache_mutex_);
+      for (const auto& entry : weight_cache_) {
+        if (entry->source_length == source_length &&
+            entry->target_length == target_length) {
+          entry->last_used = ++weight_cache_tick_;
+          return entry;
+        }
       }
-      input_capacity_ = input_num_bytes;
     }
-    if (output_capacity_ < output_num_bytes) {
-      output_buffer_ = [device_ newBufferWithLength:output_num_bytes
-                                            options:MTLResourceStorageModeShared];
-      if (!output_buffer_) {
-        output_capacity_ = 0;
-        return false;
+
+    if (source_length == 0 || target_length == 0 ||
+        source_length > std::numeric_limits<uint32_t>::max() ||
+        target_length > std::numeric_limits<uint32_t>::max()) {
+      return nullptr;
+    }
+
+    const float scale =
+        static_cast<float>(source_length) / static_cast<float>(target_length);
+    const size_t radius = static_cast<size_t>(std::ceil(scale));
+    const size_t tap_count = 2 * radius + 1;
+    size_t weight_count = 0;
+    size_t num_bytes = 0;
+    if (!CheckedMultiplySize(target_length, tap_count, &weight_count) ||
+        !CheckedMultiplySize(weight_count, sizeof(float), &num_bytes) ||
+        weight_count > std::numeric_limits<uint32_t>::max() ||
+        radius > std::numeric_limits<uint32_t>::max()) {
+      return nullptr;
+    }
+
+    id<MTLBuffer> buffer = [device_ newBufferWithLength:num_bytes
+                                                options:MTLResourceStorageModeShared];
+    if (!buffer) {
+      return nullptr;
+    }
+
+    float* weights = static_cast<float*>(buffer.contents);
+    for (size_t target_idx = 0; target_idx < target_length; ++target_idx) {
+      const float source_position = (static_cast<float>(target_idx) + 0.5f) * scale;
+      const float source_fraction = source_position - std::floor(source_position);
+      float* row = weights + target_idx * tap_count;
+      float weight_sum = 0.0f;
+      for (size_t tap_idx = 0; tap_idx < tap_count; ++tap_idx) {
+        const int tap = static_cast<int>(tap_idx) - static_cast<int>(radius);
+        const float dist =
+            std::abs((static_cast<float>(tap) - (source_fraction - 0.5f)) / scale);
+        const float w = std::max(0.0f, 1.0f - dist);
+        row[tap_idx] = w;
+        weight_sum += w;
       }
-      output_capacity_ = output_num_bytes;
+      if (weight_sum > 0.0f && std::isfinite(weight_sum)) {
+        const float inv_sum = 1.0f / weight_sum;
+        for (size_t tap_idx = 0; tap_idx < tap_count; ++tap_idx) {
+          row[tap_idx] *= inv_sum;
+        }
+      } else {
+        std::fill_n(row, tap_count, 0.0f);
+        row[radius] = 1.0f;
+      }
     }
+
+    auto entry = std::make_shared<CachedWeights>();
+    entry->source_length = source_length;
+    entry->target_length = target_length;
+    entry->radius = radius;
+    entry->buffer = buffer;
+
+    std::lock_guard<std::mutex> lock(weight_cache_mutex_);
+    for (const auto& existing : weight_cache_) {
+      if (existing->source_length == source_length &&
+          existing->target_length == target_length) {
+        existing->last_used = ++weight_cache_tick_;
+        return existing;
+      }
+    }
+    entry->last_used = ++weight_cache_tick_;
+    if (weight_cache_.size() >= kMaxWeightCacheEntries) {
+      const auto oldest = std::min_element(
+          weight_cache_.begin(),
+          weight_cache_.end(),
+          [](const auto& lhs, const auto& rhs) {
+            return lhs->last_used < rhs->last_used;
+          });
+      weight_cache_.erase(oldest);
+    }
+    weight_cache_.push_back(entry);
+    return entry;
+  }
+
+  bool EnsureBufferCapacity(id<MTLBuffer> __strong* buffer,
+                            size_t* capacity,
+                            const size_t required_bytes,
+                            const MTLResourceOptions options) {
+    if (*capacity >= required_bytes) {
+      return true;
+    }
+    id<MTLBuffer> new_buffer = [device_ newBufferWithLength:required_bytes
+                                                    options:options];
+    if (!new_buffer) {
+      *buffer = nil;
+      *capacity = 0;
+      return false;
+    }
+    *buffer = new_buffer;
+    *capacity = required_bytes;
     return true;
   }
 
-  bool EnsureResizeWeightBuffer(const size_t source_length,
-                                const size_t target_length,
-                                id<MTLBuffer> __strong* buffer,
-                                size_t* cached_source_length,
-                                size_t* cached_target_length,
-                                size_t* cached_radius) {
-    @autoreleasepool {
-      if (*buffer && *cached_source_length == source_length &&
-          *cached_target_length == target_length) {
-        return true;
-      }
-      if (source_length == 0 || target_length == 0 ||
-          source_length > std::numeric_limits<uint32_t>::max() ||
-          target_length > std::numeric_limits<uint32_t>::max()) {
-        return false;
-      }
-
-      const float scale = static_cast<float>(source_length) / static_cast<float>(target_length);
-      const size_t radius = static_cast<size_t>(std::ceil(scale));
-      const size_t tap_count = 2 * radius + 1;
-      size_t weight_count = 0;
-      if (!CheckedMultiplySize(target_length, tap_count, &weight_count) ||
-          weight_count > std::numeric_limits<uint32_t>::max() ||
-          radius > std::numeric_limits<uint32_t>::max()) {
-        return false;
-      }
-
-      id<MTLBuffer> new_buffer = [device_ newBufferWithLength:weight_count * sizeof(float)
-                                                      options:MTLResourceStorageModePrivate];
-      if (!new_buffer) {
-        return false;
-      }
-
-      id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
-      id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
-      if (!command_buffer || !encoder) {
-        return false;
-      }
-      const ResizeWeightParameters params = {
-          static_cast<uint32_t>(source_length),
-          static_cast<uint32_t>(target_length),
-          static_cast<uint32_t>(radius),
-          static_cast<uint32_t>(weight_count),
-      };
-      [encoder setComputePipelineState:resize_weight_pipeline_];
-      [encoder setBuffer:new_buffer offset:0 atIndex:0];
-      [encoder setBytes:&params length:sizeof(params) atIndex:1];
-      const NSUInteger thread_width =
-          std::min<NSUInteger>(resize_weight_pipeline_.maxTotalThreadsPerThreadgroup, 256);
-      [encoder dispatchThreads:MTLSizeMake(weight_count, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(thread_width, 1, 1)];
-      [encoder endEncoding];
-      [command_buffer commit];
-      [command_buffer waitUntilCompleted];
-      if (command_buffer.status != MTLCommandBufferStatusCompleted) {
-        LOG(ERROR) << "Metal resize weight generation failed: "
-                   << ErrorDescription(command_buffer.error);
-        return false;
-      }
-
-      *buffer = new_buffer;
-      *cached_source_length = source_length;
-      *cached_target_length = target_length;
-      *cached_radius = radius;
-      return true;
-    }
-  }
-
-  bool EnsureResizeBuffers(const size_t source_width,
-                           const size_t target_width,
-                           const size_t source_height,
-                           const size_t target_height,
-                           const size_t channels) {
-    // FP16 storage caused visible error amplification after JPEG encoding.
-    size_t intermediate_pixels = 0;
-    size_t intermediate_elements = 0;
-    size_t intermediate_num_bytes = 0;
-    size_t output_pixels = 0;
-    size_t output_num_bytes = 0;
-    if (!CheckedMultiplySize(target_width, source_height, &intermediate_pixels) ||
-        !CheckedMultiplySize(intermediate_pixels, channels, &intermediate_elements) ||
-        !CheckedMultiplySize(intermediate_elements, sizeof(float), &intermediate_num_bytes) ||
-        !CheckedMultiplySize(target_width, target_height, &output_pixels) ||
-        !CheckedMultiplySize(output_pixels, channels, &output_num_bytes)) {
+  bool EnsureSlotBuffers(ExecutionSlot& slot,
+                         const size_t input_num_bytes,
+                         const size_t warp_output_num_bytes,
+                         const bool resize_with_metal,
+                         const size_t resize_intermediate_num_bytes,
+                         const size_t resize_output_num_bytes) {
+    if (!EnsureBufferCapacity(&slot.input_buffer,
+                              &slot.input_capacity,
+                              input_num_bytes,
+                              MTLResourceStorageModeShared)) {
       return false;
     }
-    if (resize_intermediate_capacity_ < intermediate_num_bytes) {
-      resize_intermediate_buffer_ = [device_ newBufferWithLength:intermediate_num_bytes
-                                                         options:MTLResourceStorageModePrivate];
-      if (!resize_intermediate_buffer_) {
-        resize_intermediate_capacity_ = 0;
-        return false;
-      }
-      resize_intermediate_capacity_ = intermediate_num_bytes;
+    if (!resize_with_metal) {
+      return EnsureBufferCapacity(&slot.output_buffer,
+                                  &slot.output_capacity,
+                                  warp_output_num_bytes,
+                                  MTLResourceStorageModeShared);
     }
-
-    if (resize_output_capacity_ < output_num_bytes) {
-      resize_output_buffer_ = [device_ newBufferWithLength:output_num_bytes
-                                                   options:MTLResourceStorageModeShared];
-      if (!resize_output_buffer_) {
-        resize_output_capacity_ = 0;
-        return false;
-      }
-      resize_output_capacity_ = output_num_bytes;
+    if (!EnsureBufferCapacity(&slot.warp_private_buffer,
+                              &slot.warp_private_capacity,
+                              warp_output_num_bytes,
+                              MTLResourceStorageModePrivate) ||
+        !EnsureBufferCapacity(&slot.resize_output_buffer,
+                              &slot.resize_output_capacity,
+                              resize_output_num_bytes,
+                              MTLResourceStorageModeShared)) {
+      return false;
     }
-    return EnsureResizeWeightBuffer(source_width,
-                                    target_width,
-                                    &horizontal_resize_weights_,
-                                    &horizontal_weights_source_length_,
-                                    &horizontal_weights_target_length_,
-                                    &horizontal_weights_radius_) &&
-           EnsureResizeWeightBuffer(source_height,
-                                    target_height,
-                                    &vertical_resize_weights_,
-                                    &vertical_weights_source_length_,
-                                    &vertical_weights_target_length_,
-                                    &vertical_weights_radius_);
+    if (resize_intermediate_num_bytes > 0) {
+      // FP16 storage caused visible error amplification after JPEG encoding.
+      return EnsureBufferCapacity(&slot.resize_intermediate_buffer,
+                                  &slot.resize_intermediate_capacity,
+                                  resize_intermediate_num_bytes,
+                                  MTLResourceStorageModePrivate);
+    }
+    return true;
   }
 
   std::once_flag initialize_once_;
@@ -789,34 +1019,22 @@ class MetalImageWarper {
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> command_queue_ = nil;
   id<MTLLibrary> library_ = nil;
-  id<MTLComputePipelineState> pipeline_ = nil;
-  id<MTLComputePipelineState> simple_radial_to_pinhole_pipeline_ = nil;
-  id<MTLComputePipelineState> resize_weight_pipeline_ = nil;
-  id<MTLComputePipelineState> resize_horizontal_pipeline_ = nil;
-  id<MTLComputePipelineState> resize_vertical_pipeline_ = nil;
+  PipelineSet pipelines_1ch_;
+  PipelineSet pipelines_3ch_;
 
   std::mutex remap_cache_mutex_;
   std::vector<std::shared_ptr<CachedRemap>> remap_cache_;
   size_t remap_cache_bytes_ = 0;
   uint64_t cache_tick_ = 0;
 
-  std::mutex execution_mutex_;
-  id<MTLBuffer> input_buffer_ = nil;
-  size_t input_capacity_ = 0;
-  id<MTLBuffer> output_buffer_ = nil;
-  size_t output_capacity_ = 0;
-  id<MTLBuffer> resize_intermediate_buffer_ = nil;
-  size_t resize_intermediate_capacity_ = 0;
-  id<MTLBuffer> resize_output_buffer_ = nil;
-  size_t resize_output_capacity_ = 0;
-  id<MTLBuffer> horizontal_resize_weights_ = nil;
-  size_t horizontal_weights_source_length_ = 0;
-  size_t horizontal_weights_target_length_ = 0;
-  size_t horizontal_weights_radius_ = 0;
-  id<MTLBuffer> vertical_resize_weights_ = nil;
-  size_t vertical_weights_source_length_ = 0;
-  size_t vertical_weights_target_length_ = 0;
-  size_t vertical_weights_radius_ = 0;
+  std::mutex weight_cache_mutex_;
+  std::vector<std::shared_ptr<CachedWeights>> weight_cache_;
+  uint64_t weight_cache_tick_ = 0;
+
+  std::mutex pool_mutex_;
+  std::condition_variable pool_cv_;
+  std::array<ExecutionSlot, kNumExecutionSlots> slots_;
+  std::vector<size_t> free_slots_;
 };
 
 MetalImageWarper& ImageWarper() {

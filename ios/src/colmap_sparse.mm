@@ -6,6 +6,9 @@
 #include "colmap/scene/database.h"
 #include "colmap/sensor/bitmap.h"
 #include "colmap/sensor/rig.h"
+#include "colmap/util/cache.h"
+
+#include <ceres/ceres.h>
 
 #include <algorithm>
 #include <array>
@@ -254,11 +257,17 @@ std::vector<sift_metal::MatchCamRayWithJac> MakeRays(const colmap::Camera& camer
 
 void GuideMatches(sift_metal::SiftMetalMatcher& matcher,
                   const colmap::Camera& camera1,
-                  const colmap::FeatureKeypoints& keys1,
+                  uint64_t cache_key1,
                   const colmap::FeatureDescriptors& desc1,
+                  const colmap::FeatureKeypoints& keys1,
+                  const std::vector<sift_metal::MatchKeypoint>& points1,
+                  const std::vector<sift_metal::MatchCamRayWithJac>* rays1_cached,
                   const colmap::Camera& camera2,
-                  const colmap::FeatureKeypoints& keys2,
+                  uint64_t cache_key2,
                   const colmap::FeatureDescriptors& desc2,
+                  const colmap::FeatureKeypoints& keys2,
+                  const std::vector<sift_metal::MatchKeypoint>& points2,
+                  const std::vector<sift_metal::MatchCamRayWithJac>* rays2_cached,
                   double max_error,
                   colmap::TwoViewGeometry* geometry) {
   using G = colmap::TwoViewGeometry;
@@ -284,8 +293,15 @@ void GuideMatches(sift_metal::SiftMetalMatcher& matcher,
   std::vector<sift_metal::MatchResult> matches;
   bool matched;
   if (essential) {
-    const auto rays1 = MakeRays(geometry->camera1 ? *geometry->camera1 : camera1, keys1);
-    const auto rays2 = MakeRays(geometry->camera2 ? *geometry->camera2 : camera2, keys2);
+    std::vector<sift_metal::MatchCamRayWithJac> custom_rays1, custom_rays2;
+    const auto& rays1 =
+        (!geometry->camera1 && rays1_cached)
+            ? *rays1_cached
+            : (custom_rays1 = MakeRays(geometry->camera1 ? *geometry->camera1 : camera1, keys1));
+    const auto& rays2 =
+        (!geometry->camera2 && rays2_cached)
+            ? *rays2_cached
+            : (custom_rays2 = MakeRays(geometry->camera2 ? *geometry->camera2 : camera2, keys2));
     matched = matcher.MatchGuidedTangent(desc1.data.data(),
                                          desc1.data.rows(),
                                          rays1.data(),
@@ -295,11 +311,10 @@ void GuideMatches(sift_metal::SiftMetalMatcher& matcher,
                                          {},
                                          packed.data(),
                                          max_error * max_error,
-                                         &matches);
+                                         &matches,
+                                         cache_key1,
+                                         cache_key2);
   } else {
-    std::vector<sift_metal::MatchKeypoint> points1, points2;
-    for (const auto& key : keys1) points1.push_back({key.x, key.y});
-    for (const auto& key : keys2) points2.push_back({key.x, key.y});
     matched = matcher.MatchGuided(desc1.data.data(),
                                   desc1.data.rows(),
                                   points1.data(),
@@ -311,7 +326,9 @@ void GuideMatches(sift_metal::SiftMetalMatcher& matcher,
                                              : sift_metal::MatchGuidedGeometry::EPIPOLAR,
                                   packed.data(),
                                   max_error * max_error,
-                                  &matches);
+                                  &matches,
+                                  cache_key1,
+                                  cache_key2);
   }
   Require(matched, CM_SPARSE_RESOURCE_ERROR, "Metal guided matching failed");
   ConvertMatches(matches, &geometry->inlier_matches);
@@ -392,6 +409,7 @@ void Extract(cm_sparse_job& job, const fs::path& image_path, colmap::Database& d
   Require(extractor.Init(options, 1, 1, job.metallib_path),
           CM_SPARSE_RESOURCE_ERROR,
           "Cannot initialize Metal extraction from package shaders");
+  colmap::DatabaseTransaction transaction(&database);
   for (size_t i = 0; i < job.images.size(); ++i) {
     @autoreleasepool {
       const auto& input = job.images[i];
@@ -406,26 +424,34 @@ void Extract(cm_sparse_job& job, const fs::path& image_path, colmap::Database& d
               CM_SPARSE_RESOURCE_ERROR,
               "Metal feature extraction failed");
       colmap::FeatureKeypoints keypoints;
+      keypoints.reserve(extracted.keypoints.size());
+      const float scale_x = float(input.camera.width) / bitmap.Width();
+      const float scale_y = float(input.camera.height) / bitmap.Height();
       for (const auto& key : extracted.keypoints) {
         colmap::FeatureKeypoint point(key.x, key.y, key.sigma, key.orientation);
-        point.Rescale(float(input.camera.width) / bitmap.Width(),
-                      float(input.camera.height) / bitmap.Height());
+        point.Rescale(scale_x, scale_y);
         keypoints.push_back(point);
       }
       colmap::FeatureDescriptors descriptors;
       descriptors.type = colmap::FeatureExtractorType::SIFT;
-      colmap::FeatureDescriptorsFloatData floats =
-          Eigen::Map<const colmap::FeatureDescriptorsFloatData>(
-              extracted.descriptors.data(), keypoints.size(), 128);
-      // Zero rows are preserved as zero descriptors instead of dividing by zero.
-      for (Eigen::Index row = 0; row < floats.rows(); ++row) {
-        const float norm = floats.row(row).lpNorm<1>();
-        if (norm > 0 && std::isfinite(norm))
-          floats.row(row) = (floats.row(row).array() / norm).sqrt();
-        else
-          floats.row(row).setZero();
+      descriptors.data.resize(keypoints.size(), 128);
+      for (size_t row = 0; row < keypoints.size(); ++row) {
+        const float* src_row = extracted.descriptors.data() + row * 128;
+        float l1_norm = 0.0f;
+        for (int col = 0; col < 128; ++col) {
+          l1_norm += std::abs(src_row[col]);
+        }
+        uint8_t* dst_row = descriptors.data.row(row).data();
+        if (l1_norm > 0.0f && std::isfinite(l1_norm)) {
+          const float inv_norm = 1.0f / l1_norm;
+          for (int col = 0; col < 128; ++col) {
+            const float root_val = std::sqrt(src_row[col] * inv_norm);
+            dst_row[col] = colmap::TruncateCast<float, uint8_t>(std::round(512.0f * root_val));
+          }
+        } else {
+          std::fill_n(dst_row, 128, uint8_t{0});
+        }
       }
-      descriptors.data = colmap::FeatureDescriptorsToUnsignedByte(floats);
       // The public budget is descriptor rows AFTER orientation expansion.
       colmap::ExtractTopScaleFeatures(&keypoints, &descriptors, job.options.max_num_features);
       database.WriteKeypoints(input.image_id, keypoints);
@@ -443,44 +469,91 @@ void Match(cm_sparse_job& job, colmap::Database& database) {
           "Cannot initialize Metal matching from package shaders");
   colmap::TwoViewGeometryOptions geometry_options;
   geometry_options.ransac_options.random_seed = 0;
+
+  struct CachedFeatures {
+    colmap::FeatureKeypoints keypoints;
+    colmap::FeatureDescriptors descriptors;
+    std::vector<Eigen::Vector2d> points2D;
+    std::vector<sift_metal::MatchKeypoint> match_keypoints;
+    std::vector<sift_metal::MatchCamRayWithJac> cam_rays;
+    bool has_cam_rays = false;
+  };
+  const size_t feature_cache_entries = std::max<size_t>(
+      16, std::min<size_t>(256, job.options.matching_cache_bytes / (2ull * 1024 * 1024)));
+  colmap::LRUCache<colmap::image_t, CachedFeatures> feature_cache(
+      feature_cache_entries, [&](const colmap::image_t image_id) {
+        auto cached = std::make_shared<CachedFeatures>();
+        cached->keypoints = database.ReadKeypoints(image_id);
+        cached->descriptors = database.ReadDescriptors(image_id);
+        cached->points2D = colmap::FeatureKeypointsToPointsVector(cached->keypoints);
+        cached->match_keypoints.reserve(cached->keypoints.size());
+        for (const auto& key : cached->keypoints) {
+          cached->match_keypoints.push_back({key.x, key.y});
+        }
+        return cached;
+      });
+  const auto ensure_cam_rays = [](CachedFeatures& cached, const colmap::Camera& camera) {
+    if (!cached.has_cam_rays) {
+      cached.cam_rays = MakeRays(camera, cached.keypoints);
+      cached.has_cam_rays = true;
+    }
+    return &cached.cam_rays;
+  };
+
+  colmap::DatabaseTransaction transaction(&database);
   for (size_t i = 0; i < job.pairs.size(); ++i) {
     @autoreleasepool {
       const auto& first = job.images[job.pairs[i].first];
       const auto& second = job.images[job.pairs[i].second];
-      const auto keys1 = database.ReadKeypoints(first.image_id);
-      const auto keys2 = database.ReadKeypoints(second.image_id);
-      const auto desc1 = database.ReadDescriptors(first.image_id);
-      const auto desc2 = database.ReadDescriptors(second.image_id);
+      const auto feat1 = feature_cache.Get(first.image_id);
+      const auto feat2 = feature_cache.Get(second.image_id);
       colmap::FeatureMatches matches;
       colmap::TwoViewGeometry geometry;
-      if (!keys1.empty() && !keys2.empty()) {
+      if (!feat1->keypoints.empty() && !feat2->keypoints.empty()) {
         std::vector<sift_metal::MatchResult> metal_matches;
-        Require(matcher.Match(desc1.data.data(),
-                              desc1.data.rows(),
-                              desc2.data.data(),
-                              desc2.data.rows(),
+        const uint64_t cache_key1 = static_cast<uint64_t>(first.image_id);
+        const uint64_t cache_key2 = static_cast<uint64_t>(second.image_id);
+        Require(matcher.Match(feat1->descriptors.data.data(),
+                              feat1->descriptors.data.rows(),
+                              feat2->descriptors.data.data(),
+                              feat2->descriptors.data.rows(),
                               {},
-                              &metal_matches),
+                              &metal_matches,
+                              cache_key1,
+                              cache_key2),
                 CM_SPARSE_RESOURCE_ERROR,
                 "Metal feature matching failed");
         ConvertMatches(metal_matches, &matches);
         job.Check();
         geometry = colmap::EstimateTwoViewGeometry(first.camera,
-                                                   colmap::FeatureKeypointsToPointsVector(keys1),
+                                                   feat1->points2D,
                                                    second.camera,
-                                                   colmap::FeatureKeypointsToPointsVector(keys2),
+                                                   feat2->points2D,
                                                    matches,
                                                    geometry_options);
-        if (geometry.inlier_matches.size() >= size_t(geometry_options.min_num_inliers))
+        if (geometry.inlier_matches.size() >= size_t(geometry_options.min_num_inliers)) {
+          const std::vector<sift_metal::MatchCamRayWithJac>* rays1 = nullptr;
+          const std::vector<sift_metal::MatchCamRayWithJac>* rays2 = nullptr;
+          if (geometry.E) {
+            if (!geometry.camera1) rays1 = ensure_cam_rays(*feat1, first.camera);
+            if (!geometry.camera2) rays2 = ensure_cam_rays(*feat2, second.camera);
+          }
           GuideMatches(matcher,
                        first.camera,
-                       keys1,
-                       desc1,
+                       cache_key1,
+                       feat1->descriptors,
+                       feat1->keypoints,
+                       feat1->match_keypoints,
+                       rays1,
                        second.camera,
-                       keys2,
-                       desc2,
+                       cache_key2,
+                       feat2->descriptors,
+                       feat2->keypoints,
+                       feat2->match_keypoints,
+                       rays2,
                        geometry_options.ransac_options.max_error,
                        &geometry);
+        }
       }
       database.WriteMatches(first.image_id, second.image_id, matches);
       // Match the desktop verifier's storage contract: skipped pairs have no
@@ -509,11 +582,13 @@ std::shared_ptr<colmap::Reconstruction> Map(cm_sparse_job& job,
   options->ba_refine_focal_length = job.options.refine_intrinsics != 0;
   options->ba_refine_extra_params = job.options.refine_intrinsics != 0;
   options->ba_refine_sensor_from_rig = false;
-  // The mobile dependency build excludes SuiteSparse and LAPACK. Select the
-  // available libraries explicitly, including when auto-selection switches
-  // from dense to sparse Schur as the reconstruction grows.
+  // Select Accelerate Sparse and LAPACK (when built into Ceres) explicitly,
+  // including when auto-selection switches from dense to sparse Schur as the
+  // reconstruction grows.
   options->ba_sparse_linear_algebra_library_type = "ACCELERATE_SPARSE";
-  options->ba_dense_linear_algebra_library_type = "EIGEN";
+  options->ba_dense_linear_algebra_library_type =
+      ceres::IsDenseLinearAlgebraLibraryTypeAvailable(ceres::LAPACK) ? "LAPACK"
+                                                                     : "EIGEN";
   auto manager = std::make_shared<colmap::ReconstructionManager>();
   colmap::IncrementalPipeline pipeline(options, database, manager);
   pipeline.SetCheckIfStoppedFunc([&job] { return job.cancelled.load() || job.TimedOut(); });

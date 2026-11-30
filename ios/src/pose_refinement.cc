@@ -230,7 +230,10 @@ void RefineKnownPoses(
   ba.ceres->solver_options.num_threads = num_threads;
   ba.ceres->solver_options.sparse_linear_algebra_library_type =
       ceres::ACCELERATE_SPARSE;
-  ba.ceres->solver_options.dense_linear_algebra_library_type = ceres::EIGEN;
+  ba.ceres->solver_options.dense_linear_algebra_library_type =
+      ceres::IsDenseLinearAlgebraLibraryTypeAvailable(ceres::LAPACK)
+          ? ceres::LAPACK
+          : ceres::EIGEN;
   ba.ceres->solver_options.logging_type = ceres::SILENT;
 
   auto adjuster =
@@ -325,7 +328,9 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineKnownPoses(
                 triangulation.create_max_angle_error,
                 triangulation.continue_max_angle_error});
   pipeline_options->ba_sparse_linear_algebra_library_type = "ACCELERATE_SPARSE";
-  pipeline_options->ba_dense_linear_algebra_library_type = "EIGEN";
+  pipeline_options->ba_dense_linear_algebra_library_type =
+      ceres::IsDenseLinearAlgebraLibraryTypeAvailable(ceres::LAPACK) ? "LAPACK"
+                                                                     : "EIGEN";
   auto manager = std::make_shared<colmap::ReconstructionManager>();
   colmap::IncrementalPipeline pipeline(pipeline_options, database, manager);
   pipeline.SetCheckIfStoppedFunc(check_if_stopped);

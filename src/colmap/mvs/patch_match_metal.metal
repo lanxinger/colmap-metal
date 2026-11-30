@@ -294,7 +294,8 @@ inline void ComposeHomography(device const float* poses,
   const float dist =
       depth * (normal[0] * (p.ref_inv_K[0] * col + p.ref_inv_K[1]) +
                normal[1] * (p.ref_inv_K[2] * row + p.ref_inv_K[3]) + normal[2]);
-  const float inv_dist = 1.0f / dist;
+  const float inv_dist =
+      (fabs(dist) > 1e-12f && isfinite(dist)) ? (1.0f / dist) : 0.0f;
 
   const float inv_dist_N0 = inv_dist * normal[0];
   const float inv_dist_N1 = inv_dist * normal[1];
@@ -434,10 +435,14 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
   float tform[9];
   ComposeHomography(poses, src_image_idx, row, col, depth, normal, p, tform);
 
-  float tform_step[8];
-  for (int i = 0; i < 8; ++i) {
-    tform_step[i] = kWindowStep * tform[i];
-  }
+  const float tform_step[6] = {
+      kWindowStep * tform[0],
+      kWindowStep * tform[1],
+      kWindowStep * tform[3],
+      kWindowStep * tform[4],
+      kWindowStep * tform[6],
+      kWindowStep * tform[7],
+  };
 
   const int row_start = row - kWindowRadius;
   const int col_start = col - kWindowRadius;
@@ -495,20 +500,24 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
       // Accumulate warped source coordinates per row to reduce numerical
       // errors.
       col_src += tform_step[0];
-      row_src += tform_step[3];
-      z += tform_step[6];
+      row_src += tform_step[2];
+      z += tform_step[4];
     }
 
     ref_image_base_idx += kWindowStep * kNumLocalColumns;
     ref_image_idx = ref_image_base_idx;
 
     base_col_src += tform_step[1];
-    base_row_src += tform_step[4];
-    base_z += tform_step[7];
+    base_row_src += tform_step[3];
+    base_z += tform_step[5];
 
     col_src = base_col_src;
     row_src = base_row_src;
     z = base_z;
+  }
+
+  if (!(bilateral_weight_sum > 0.0f) || !isfinite(bilateral_weight_sum)) {
+    return kMaxCost;
   }
 
   const float inv_bilateral_weight_sum = 1.0f / bilateral_weight_sum;
@@ -524,14 +533,17 @@ inline float ComputeNCC(threadgroup const float* local_ref_image,
   // always be larger than 0. Hence, the check below is only needed to avoid
   // numerical issues.
   const float kMinVar = 1e-5f;
-  if (ref_color_var < kMinVar || src_color_var < kMinVar) {
+  if (!(ref_color_var >= kMinVar) || !(src_color_var >= kMinVar)) {
     return kMaxCost;
   }
 
   const float src_ref_color_covar = src_ref_sum - local_ref_sum * src_sum;
   const float src_ref_color_var = sqrt(ref_color_var * src_color_var);
-  return max(0.0f,
-             min(kMaxCost, 1.0f - src_ref_color_covar / src_ref_color_var));
+  const float ncc = 1.0f - src_ref_color_covar / src_ref_color_var;
+  if (!isfinite(ncc)) {
+    return kMaxCost;
+  }
+  return max(0.0f, min(kMaxCost, ncc));
 }
 
 // Reprojection error of the point of the reference image after warping it to
@@ -551,9 +563,12 @@ inline float ComputeGeomConsistencyCost(device const float* poses,
   ComputePointAtDepth(row, col, depth, p, forward_point);
 
   // Project point in reference image to source image.
-  const float inv_forward_z =
-      1.0f / (P[8] * forward_point[0] + P[9] * forward_point[1] +
-              P[10] * forward_point[2] + P[11]);
+  const float forward_z = P[8] * forward_point[0] + P[9] * forward_point[1] +
+                          P[10] * forward_point[2] + P[11];
+  if (!(forward_z > 0.0f) || !isfinite(forward_z)) {
+    return max_cost;
+  }
+  const float inv_forward_z = 1.0f / forward_z;
   float src_col =
       inv_forward_z * (P[0] * forward_point[0] + P[1] * forward_point[1] +
                        P[2] * forward_point[2] + P[3]);
@@ -562,19 +577,21 @@ inline float ComputeGeomConsistencyCost(device const float* poses,
                        P[6] * forward_point[2] + P[7]);
 
   // Extract depth in source image (nearest neighbor, zero border).
+  // Range-check in float before casting to int so NaN/Inf/huge values cannot
+  // bypass bounds checks.
+  if (!(src_col >= -0.5f && src_col < float(p.src_width) - 0.5f &&
+        src_row >= -0.5f && src_row < float(p.src_height) - 0.5f)) {
+    return max_cost;
+  }
   const int src_col_idx = int(floor(src_col + 0.5f));
   const int src_row_idx = int(floor(src_row + 0.5f));
-  float src_depth = 0.0f;
-  if (src_col_idx >= 0 && src_row_idx >= 0 && src_col_idx < p.src_width &&
-      src_row_idx < p.src_height) {
-    src_depth = src_depth_maps[(size_t(image_idx) * p.src_height +
-                                size_t(src_row_idx)) *
-                                   p.src_width +
-                               size_t(src_col_idx)];
-  }
+  const float src_depth =
+      src_depth_maps[(size_t(image_idx) * p.src_height + size_t(src_row_idx)) *
+                         p.src_width +
+                     size_t(src_col_idx)];
 
-  // Projection outside of source image.
-  if (src_depth == 0.0f) {
+  // Projection outside of source image or missing source depth.
+  if (!(src_depth > 0.0f) || !isfinite(src_depth)) {
     return max_cost;
   }
 
@@ -587,6 +604,9 @@ inline float ComputeGeomConsistencyCost(device const float* poses,
       inv_P[4] * src_col + inv_P[5] * src_row + inv_P[6] * src_depth + inv_P[7];
   const float backward_point_z = inv_P[8] * src_col + inv_P[9] * src_row +
                                  inv_P[10] * src_depth + inv_P[11];
+  if (!(backward_point_z > 0.0f) || !isfinite(backward_point_z)) {
+    return max_cost;
+  }
   const float inv_backward_point_z = 1.0f / backward_point_z;
   const float backward_col =
       inv_backward_point_z *
@@ -597,7 +617,11 @@ inline float ComputeGeomConsistencyCost(device const float* poses,
 
   const float diff_col = col - backward_col;
   const float diff_row = row - backward_row;
-  return min(max_cost, sqrt(diff_col * diff_col + diff_row * diff_row));
+  const float cost = sqrt(diff_col * diff_col + diff_row * diff_row);
+  if (!isfinite(cost)) {
+    return max_cost;
+  }
+  return min(max_cost, cost);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -648,7 +672,8 @@ inline float ComputeSelProb(const float alpha,
                             const float prev_weight) {
   const float zn0 = (1.0f - alpha) * (1.0f - beta);
   const float zn1 = alpha * beta;
-  const float curr = zn1 / (zn0 + zn1);
+  const float denom = zn0 + zn1;
+  const float curr = (denom > 0.0f && isfinite(denom)) ? (zn1 / denom) : 0.5f;
   return prev_weight * prev + (1.0f - prev_weight) * curr;
 }
 
@@ -694,6 +719,9 @@ inline float ComputeResolutionProb(thread const float* H,
   const float src_area = fabs(
       0.5f * (S1[0] * S2[1] - S2[0] * S1[1] - S1[0] * S4[1] + S2[0] * S3[1] -
               S3[0] * S2[1] + S4[0] * S1[1] + S3[0] * S4[1] - S4[0] * S3[1]));
+  if (!isfinite(src_area) || src_area <= 0.0f) {
+    return 0.0f;
+  }
   if (ref_area > src_area) {
     return src_area / ref_area;
   } else {
@@ -1044,13 +1072,23 @@ kernel void SweepFromTopToBottom(
     {
       float sum = 0.0f;
       for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
-        sum += sampling_probs[image_idx];
+        const float prob = sampling_probs[image_idx];
+        sum += (prob > 0.0f && isfinite(prob)) ? prob : 0.0f;
       }
-      const float inv_sum = 1.0f / sum;
-      float cum_value = 0.0f;
-      for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
-        cum_value += sampling_probs[image_idx] * inv_sum;
-        sampling_probs[image_idx] = cum_value;
+      if (sum > 0.0f && isfinite(sum)) {
+        const float inv_sum = 1.0f / sum;
+        float cum_value = 0.0f;
+        for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
+          const float prob = sampling_probs[image_idx];
+          const float valid_prob =
+              (prob > 0.0f && isfinite(prob)) ? prob : 0.0f;
+          cum_value += valid_prob * inv_sum;
+          sampling_probs[image_idx] = cum_value;
+        }
+      } else {
+        for (int image_idx = 0; image_idx < num_src_images; ++image_idx) {
+          sampling_probs[image_idx] = 0.0f;
+        }
       }
     }
 

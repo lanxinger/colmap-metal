@@ -10,7 +10,7 @@
 #ifndef ConvolutionSeries_h
 #define ConvolutionSeries_h
 
-#define CONVOLUTION_WEIGHTS_LENGTH 32
+#define CONVOLUTION_WEIGHTS_LENGTH 96
 // Consecutive outputs computed per thread along the filter axis; interior
 // threads share the overlapping tap window instead of re-reading it.
 #define CONVOLUTION_OUTPUTS_PER_THREAD 4

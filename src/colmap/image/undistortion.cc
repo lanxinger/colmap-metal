@@ -285,14 +285,14 @@ void UndistortImage(const UndistortCameraOptions& options,
   bool warped_with_metal = false;
 #if defined(COLMAP_METAL_ENABLED)
   // Below this size the fixed GPU dispatch and synchronization overhead is
-  // larger than the measured CPU cost. Already-undistorted cameras use the
-  // clone/rescale fast path in WarpImageBetweenCameras.
+  // larger than the measured CPU cost.
   constexpr size_t kMinPixelsForMetalWarp = 1024 * 1024;
+  const size_t source_pixels = distorted_camera.width * distorted_camera.height;
+  const size_t target_pixels =
+      undistorted_camera->width * undistorted_camera->height;
   if (options.warp_options.interpolation ==
           WarpImageOptions::Interpolation::kBilinear &&
-      !distorted_camera.IsUndistorted() &&
-      distorted_camera.width * distorted_camera.height >=
-          kMinPixelsForMetalWarp) {
+      std::max(source_pixels, target_pixels) >= kMinPixelsForMetalWarp) {
     warped_with_metal =
         internal::WarpImageBetweenCamerasMetal(options.warp_options,
                                                distorted_camera,

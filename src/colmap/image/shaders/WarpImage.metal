@@ -28,6 +28,7 @@ struct ResizeImageParameters {
   uint target_width;
   uint target_height;
   uint channels;
+  uint radius;
   uint pixel_count;
 };
 
@@ -47,8 +48,12 @@ static void writeWarpedPixel(device const uchar* source,
                              const float2 source_point,
                              constant WarpImageParameters& params,
                              const uint pixel_index) {
-  const uint target_offset = pixel_index * params.channels;
-  if (!isfinite(source_point.x) || !isfinite(source_point.y)) {
+  const ulong target_offset = ulong(pixel_index) * params.channels;
+  if (params.source_width < 2 || params.source_height < 2 ||
+      !(source_point.x >= 0.0f &&
+        source_point.x < float(params.source_width - 1) &&
+        source_point.y >= 0.0f &&
+        source_point.y < float(params.source_height - 1))) {
     for (uint channel = 0; channel < params.channels; ++channel) {
       target[target_offset + channel] = 0;
     }
@@ -57,24 +62,14 @@ static void writeWarpedPixel(device const uchar* source,
 
   const int x0 = int(floor(source_point.x));
   const int y0 = int(floor(source_point.y));
-  const int x1 = x0 + 1;
-  const int y1 = y0 + 1;
-  if (x0 < 0 || y0 < 0 || x1 >= int(params.source_width) ||
-      y1 >= int(params.source_height)) {
-    for (uint channel = 0; channel < params.channels; ++channel) {
-      target[target_offset + channel] = 0;
-    }
-    return;
-  }
-
   const float dx = source_point.x - float(x0);
   const float dy = source_point.y - float(y0);
-  const uint offset00 =
-      (uint(y0) * params.source_width + uint(x0)) * params.channels;
-  const uint offset01 = offset00 + params.channels;
-  const uint offset10 =
-      (uint(y1) * params.source_width + uint(x0)) * params.channels;
-  const uint offset11 = offset10 + params.channels;
+  const ulong offset00 =
+      (ulong(y0) * params.source_width + ulong(x0)) * params.channels;
+  const ulong offset01 = offset00 + params.channels;
+  const ulong offset10 =
+      (ulong(y0 + 1) * params.source_width + ulong(x0)) * params.channels;
+  const ulong offset11 = offset10 + params.channels;
 
   for (uint channel = 0; channel < params.channels; ++channel) {
     const float top = mix(float(source[offset00 + channel]),
@@ -85,7 +80,7 @@ static void writeWarpedPixel(device const uchar* source,
                              dx);
     const float value = mix(top, bottom, dy);
     target[target_offset + channel] =
-        uchar(clamp(floor(value + 0.5f), 0.0f, 255.0f));
+        uchar(clamp(round(value), 0.0f, 255.0f));
   }
 }
 
@@ -164,20 +159,21 @@ kernel void resizeTriangleHorizontal(device const uchar* source [[buffer(0)]],
   const float scale = float(params.source_width) / float(params.target_width);
   const float source_position = (float(target_x) + 0.5f) * scale;
   const int center_source_x = int(floor(source_position));
-  const int radius = int(ceil(scale));
+  const int radius = int(params.radius);
   const uint tap_count = uint(2 * radius + 1);
-  const uint weight_offset = target_x * tap_count;
+  const ulong weight_offset = ulong(target_x) * tap_count;
 
-  const uint target_offset = pixel_index * params.channels;
+  const ulong target_offset = ulong(pixel_index) * params.channels;
   float4 weighted_sum = 0.0f;
   float weight_sum = 0.0f;
   for (int tap = -radius; tap <= radius; ++tap) {
-    const float weight = weights[weight_offset + uint(tap + radius)];
+    const float weight = weights[weight_offset + ulong(tap + radius)];
     weight_sum += weight;
     const int source_x =
         clamp(center_source_x + tap, 0, int(params.source_width) - 1);
-    const uint source_offset =
-        (source_y * params.source_width + uint(source_x)) * params.channels;
+    const ulong source_offset =
+        (ulong(source_y) * params.source_width + ulong(source_x)) *
+        params.channels;
     for (uint channel = 0; channel < params.channels; ++channel) {
       weighted_sum[channel] += weight * float(source[source_offset + channel]);
     }
@@ -204,20 +200,21 @@ kernel void resizeTriangleVertical(device const float* intermediate
   const float scale = float(params.source_height) / float(params.target_height);
   const float source_position = (float(target_y) + 0.5f) * scale;
   const int center_source_y = int(floor(source_position));
-  const int radius = int(ceil(scale));
+  const int radius = int(params.radius);
   const uint tap_count = uint(2 * radius + 1);
-  const uint weight_offset = target_y * tap_count;
+  const ulong weight_offset = ulong(target_y) * tap_count;
 
-  const uint target_offset = pixel_index * params.channels;
+  const ulong target_offset = ulong(pixel_index) * params.channels;
   float4 weighted_sum = 0.0f;
   float weight_sum = 0.0f;
   for (int tap = -radius; tap <= radius; ++tap) {
-    const float weight = weights[weight_offset + uint(tap + radius)];
+    const float weight = weights[weight_offset + ulong(tap + radius)];
     weight_sum += weight;
     const int source_y =
         clamp(center_source_y + tap, 0, int(params.source_height) - 1);
-    const uint source_offset =
-        (uint(source_y) * params.target_width + target_x) * params.channels;
+    const ulong source_offset =
+        (ulong(source_y) * params.target_width + ulong(target_x)) *
+        params.channels;
     for (uint channel = 0; channel < params.channels; ++channel) {
       weighted_sum[channel] += weight * intermediate[source_offset + channel];
     }
@@ -225,6 +222,6 @@ kernel void resizeTriangleVertical(device const float* intermediate
   for (uint channel = 0; channel < params.channels; ++channel) {
     const float value = weighted_sum[channel] / weight_sum;
     target[target_offset + channel] =
-        uchar(clamp(floor(value + 0.5f), 0.0f, 255.0f));
+        uchar(clamp(round(value), 0.0f, 255.0f));
   }
 }

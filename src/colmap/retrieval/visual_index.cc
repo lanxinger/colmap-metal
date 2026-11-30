@@ -19,42 +19,10 @@
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVF.h>
 #include <faiss/index_io.h>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace colmap {
 namespace retrieval {
 namespace {
-
-template <typename Func>
-void RunFaissWithNumThreads([[maybe_unused]] const int num_threads,
-                            const Func& func) {
-  std::exception_ptr error;
-#ifdef _OPENMP
-#pragma omp parallel num_threads(1)
-#endif
-  {
-#ifdef _OPENMP
-    omp_set_num_threads(GetEffectiveNumThreads(num_threads));
-#ifdef _MSC_VER
-    omp_set_nested(1);
-#else
-    omp_set_max_active_levels(1);
-#endif
-#endif
-    // Exceptions cannot cross an OpenMP region. Rethrow after restoring the
-    // caller's OpenMP settings on leaving the region.
-    try {
-      func();
-    } catch (...) {
-      error = std::current_exception();
-    }
-  }
-  if (error) {
-    std::rethrow_exception(error);
-  }
-}
 
 std::unique_ptr<faiss::Index> BuildFaissIndex(
     const VisualIndex::BuildOptions& options,
@@ -62,7 +30,7 @@ std::unique_ptr<faiss::Index> BuildFaissIndex(
   VLOG(2) << "Building flat search index for visual words";
   auto index = std::make_unique<faiss::IndexFlatL2>(visual_words.cols());
 
-  RunFaissWithNumThreads(options.num_threads, [&] {
+  RunWithOpenMPThreads(options.num_threads, [&] {
     index->add(visual_words.rows(), visual_words.data());
   });
 
@@ -562,7 +530,7 @@ class FaissVisualIndex : public VisualIndex {
     clustering.verbose = VLOG_IS_ON(3);
 
     faiss::IndexFlatL2 index(kDescDim);
-    RunFaissWithNumThreads(options.num_threads, [&] {
+    RunWithOpenMPThreads(options.num_threads, [&] {
       clustering.train(descriptors.rows(), descriptors.data(), index);
     });
 
@@ -639,7 +607,7 @@ class FaissVisualIndex : public VisualIndex {
     WordIds word_ids(descriptors.rows(), num_neighbors);
     Eigen::RowMajorMatrixXf distances(descriptors.rows(), num_neighbors);
 
-    RunFaissWithNumThreads(num_threads, [&] {
+    RunWithOpenMPThreads(num_threads, [&] {
       if (dynamic_cast<const faiss::IndexIVF*>(index_.get()) != nullptr) {
         faiss::IVFSearchParameters search_params;
         search_params.nprobe = num_checks;

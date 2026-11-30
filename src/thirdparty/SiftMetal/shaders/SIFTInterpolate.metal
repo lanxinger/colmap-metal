@@ -166,16 +166,21 @@ float3x3 hessian3D(
 }
 
 
-float3 interpolationStep(
+bool interpolationStep(
     texture2d_array<float, access::read> t [[texture(0)]],
     int x,
     int y,
-    int scale
+    int scale,
+    thread float3& outAlpha
 ) {
     const float3x3 H = hessian3D(t, x, y, scale);
-    float3x3 Hi = -1.0 * invert(H);
+    float3x3 Hi;
+    if (!invertSymmetric(H, Hi)) {
+        return false;
+    }
     const float3 dD = derivatives3D(t, x, y, scale);
-    return Hi * dD;
+    outAlpha = (-1.0f * Hi) * dD;
+    return all(isfinite(outAlpha));
 }
 
 
@@ -195,7 +200,7 @@ bool outOfBounds(int x, int y, int scale, int width, int height, int scales) {
 kernel void siftInterpolate(
     device SIFTInterpolateOutputKeypoint * outputKeypoints [[buffer(0)]],
     device SIFTInterpolateInputKeypoint * inputKeypoints [[buffer(1)]],
-    device SIFTInterpolateParameters & parameters [[buffer(2)]],
+    constant SIFTInterpolateParameters & parameters [[buffer(2)]],
     texture2d_array<float, access::read> dogTextures [[texture(0)]],
     uint gid [[thread_position_in_grid]]
 ) {
@@ -203,9 +208,7 @@ kernel void siftInterpolate(
     SIFTInterpolateOutputKeypoint output;
     output.converged = 0;
     outputKeypoints[gid] = output;
-    
-    float value = dogTextures.read(textureCoord(input.x, input.y), input.scale).r;
-        
+
     const int maxIterations = parameters.maxIterations;
     const float maxOffset = parameters.maxOffset;
     const int width = parameters.width;
@@ -224,8 +227,7 @@ kernel void siftInterpolate(
     float3 alpha = float3(0);
 
     for (int i = 0; i < maxIterations; ++i) {
-        alpha = interpolationStep(dogTextures, x, y, scale);
-        if (!all(isfinite(alpha))) {
+        if (!interpolationStep(dogTextures, x, y, scale, alpha)) {
             return;
         }
 
@@ -265,7 +267,7 @@ kernel void siftInterpolate(
         return;
     }
 
-    value = interpolateContrast(dogTextures, x, y, scale, alpha);
+    const float value = interpolateContrast(dogTextures, x, y, scale, alpha);
     if (!isfinite(value)) {
         return;
     }

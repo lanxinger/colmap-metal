@@ -498,10 +498,16 @@ std::optional<int> Bitmap::ExifOrientation() const {
 std::optional<std::string> Bitmap::ExifCameraModel() const {
   const auto make = GetMetaData("Make");
   const auto model = GetMetaData("Model");
-  float focal_length;
-  if (!make || !model ||
-      (!GetMetaData("Exif:FocalLengthIn35mmFilm", "float", &focal_length) &&
-       !GetMetaData("Exif:FocalLength", "float", &focal_length))) {
+  if (!make || !model) {
+    return std::nullopt;
+  }
+  float focal_length = 0.0f;
+  const bool has_focal =
+      (GetMetaData("Exif:FocalLengthIn35mmFilm", "float", &focal_length) &&
+       std::isfinite(focal_length) && focal_length > 0.0f) ||
+      (GetMetaData("Exif:FocalLength", "float", &focal_length) &&
+       std::isfinite(focal_length) && focal_length > 0.0f);
+  if (!has_focal) {
     return std::nullopt;
   }
   std::ostringstream result;
@@ -616,6 +622,10 @@ bool Bitmap::Read(const std::filesystem::path& path,
         return false;
       }
       std::vector<uint8_t> rgba(rgba_bytes);
+      const CGImageAlphaInfo alpha_info = CGImageGetAlphaInfo(image.Get());
+      const bool is_opaque = alpha_info == kCGImageAlphaNone ||
+                             alpha_info == kCGImageAlphaNoneSkipLast ||
+                             alpha_info == kCGImageAlphaNoneSkipFirst;
       CFHandle<CGColorSpaceRef> colorspace(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
       CFHandle<CGContextRef> context(
           CGBitmapContextCreate(rgba.data(),
@@ -624,23 +634,33 @@ bool Bitmap::Read(const std::filesystem::path& path,
                                 8,
                                 static_cast<size_t>(w) * 4,
                                 colorspace.Get(),
-                                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast));
+                                kCGBitmapByteOrder32Big |
+                                    (is_opaque ? kCGImageAlphaNoneSkipLast
+                                               : kCGImageAlphaPremultipliedLast)));
       if (!context.Get()) return false;
       CGContextSetBlendMode(context.Get(), kCGBlendModeCopy);
       CGContextSetInterpolationQuality(context.Get(), kCGInterpolationNone);
       CGContextDrawImage(context.Get(), CGRectMake(0, 0, w, h), image.Get());
       Bitmap result(w, h, as_rgb);
       const auto linear_table = SRGBTransferTable(true);
-      for (size_t pixel = 0; pixel < static_cast<size_t>(w) * h; ++pixel) {
-        const int alpha = rgba[pixel * 4 + 3];
+      const size_t num_pixels = static_cast<size_t>(w) * h;
+      for (size_t pixel = 0; pixel < num_pixels; ++pixel) {
+        const uint8_t* src = rgba.data() + pixel * 4;
         uint8_t color[3];
-        for (int channel = 0; channel < 3; ++channel) {
-          // Drop alpha after recovering straight RGB. A fully transparent
-          // source pixel has no recoverable color after color-managed drawing.
-          color[channel] =
-              alpha == 0 ? 0
-                         : ByteValue(static_cast<double>(rgba[pixel * 4 + channel]) * 255 / alpha);
-          if (linearize_colorspace) color[channel] = linear_table[color[channel]];
+        if (is_opaque || src[3] == 255) {
+          for (int channel = 0; channel < 3; ++channel) {
+            color[channel] = linearize_colorspace ? linear_table[src[channel]] : src[channel];
+          }
+        } else if (src[3] == 0) {
+          std::fill_n(color, 3, uint8_t{0});
+        } else {
+          const int alpha = src[3];
+          for (int channel = 0; channel < 3; ++channel) {
+            // Drop alpha after recovering straight RGB. A fully transparent
+            // source pixel has no recoverable color after color-managed drawing.
+            const uint8_t straight = ByteValue(static_cast<double>(src[channel]) * 255 / alpha);
+            color[channel] = linearize_colorspace ? linear_table[straight] : straight;
+          }
         }
         if (as_rgb) {
           std::copy_n(color, 3, result.data_.begin() + pixel * 3);
@@ -678,18 +698,27 @@ bool Bitmap::Write(const std::filesystem::path& path, const bool delinearize_col
       CFHandle<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
           nullptr, reinterpret_cast<const UInt8*>(native_path.data()), native_path.size(), false));
       if (!url.Get()) return false;
+      std::vector<uint8_t> converted;
+      if (IsGrey()) {
+        converted.resize(CheckedBytes(width_, height_, 3));
+        for (size_t pixel = 0; pixel < data_.size(); ++pixel) {
+          std::fill_n(converted.begin() + pixel * 3, 3, data_[pixel]);
+        }
+      } else if (linear_colorspace_ && delinearize_colorspace) {
+        converted = data_;
+      }
+      const bool write_linear = linear_colorspace_ && !delinearize_colorspace;
+      if (linear_colorspace_ && delinearize_colorspace) {
+        ConvertSRGB(converted, false);
+      }
+      const std::vector<uint8_t>& output_data = converted.empty() ? data_ : converted;
       CFHandle<CGImageDestinationRef> destination(CGImageDestinationCreateWithURL(
           url.Get(), jpeg ? CFSTR("public.jpeg") : CFSTR("public.png"), 1, nullptr));
       if (!destination.Get()) return false;
-      Bitmap output = CloneAsRGB();
-      const bool write_linear = linear_colorspace_ && !delinearize_colorspace;
-      if (linear_colorspace_ && delinearize_colorspace) {
-        ConvertSRGB(output.data_, false);
-      }
       CFHandle<CGColorSpaceRef> colorspace(
           CGColorSpaceCreateWithName(write_linear ? kCGColorSpaceLinearSRGB : kCGColorSpaceSRGB));
       CFHandle<CGDataProviderRef> provider(
-          CGDataProviderCreateWithData(nullptr, output.data_.data(), output.data_.size(), nullptr));
+          CGDataProviderCreateWithData(nullptr, output_data.data(), output_data.size(), nullptr));
       CFHandle<CGImageRef> image(CGImageCreate(width_,
                                                height_,
                                                8,
@@ -787,6 +816,29 @@ void Bitmap::Rot90(int k) {
   data_ = std::move(output);
 }
 
+void Bitmap::Crop(const int left, const int top, const int width, const int height) {
+  CheckStorage(*this);
+  if (left < 0 || top < 0 || width <= 0 || height <= 0 || left > width_ - width ||
+      top > height_ - height) {
+    throw std::invalid_argument("Crop region is out of bitmap bounds");
+  }
+  if (left == 0 && top == 0 && width == width_ && height == height_) {
+    return;
+  }
+  std::vector<uint8_t> cropped(CheckedBytes(width, height, channels_));
+  const size_t src_pitch = static_cast<size_t>(width_) * channels_;
+  const size_t dst_pitch = static_cast<size_t>(width) * channels_;
+  const size_t left_offset = static_cast<size_t>(left) * channels_;
+  for (int y = 0; y < height; ++y) {
+    std::memcpy(cropped.data() + static_cast<size_t>(y) * dst_pitch,
+                data_.data() + static_cast<size_t>(top + y) * src_pitch + left_offset,
+                dst_pitch);
+  }
+  width_ = width;
+  height_ = height;
+  data_ = std::move(cropped);
+}
+
 Bitmap Bitmap::Clone() const { return *this; }
 
 Bitmap Bitmap::CloneAsGrey() const {
@@ -876,6 +928,10 @@ std::ostream& operator<<(std::ostream& stream, const Bitmap& bitmap) {
 float JetColormap::Red(const float gray) { return Base(gray - 0.25f); }
 float JetColormap::Green(const float gray) { return Base(gray); }
 float JetColormap::Blue(const float gray) { return Base(gray + 0.25f); }
+
+BitmapColor<uint8_t> JetColormap::ToBitmapColor(const float gray) {
+  return BitmapColor<float>(255 * Red(gray), 255 * Green(gray), 255 * Blue(gray)).Cast<uint8_t>();
+}
 
 float JetColormap::Base(const float value) {
   if (value <= 0.125f) return 0;

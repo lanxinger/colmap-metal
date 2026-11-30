@@ -3,15 +3,13 @@
 #include "colmap/feature/index.h"
 
 #include "colmap/util/logging.h"
+#include "colmap/util/threading.h"
 
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFFlat.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/IndexPQ.h>
 #include <faiss/IndexScalarQuantizer.h>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace colmap {
 namespace {
@@ -31,17 +29,7 @@ class FaissFeatureDescriptorIndex : public FeatureDescriptorIndex {
       return;
     }
 
-#pragma omp parallel num_threads(1)
-    {
-#ifdef _OPENMP
-      omp_set_num_threads(num_threads_);
-#ifdef _MSC_VER
-      omp_set_nested(1);
-#else
-      omp_set_max_active_levels(1);
-#endif
-#endif
-
+    RunWithOpenMPThreads(num_threads_, [&] {
       if (index_descriptors.data.rows() >= 512) {
         const int num_centroids = 4 * std::sqrt(index_descriptors.data.rows());
         coarse_quantizer_ =
@@ -79,7 +67,7 @@ class FaissFeatureDescriptorIndex : public FeatureDescriptorIndex {
         index_->add(index_descriptors.data.rows(),
                     index_descriptors.data.data());
       }
-    }
+    });
   }
 
   void Search(int num_neighbors,
@@ -114,17 +102,7 @@ class FaissFeatureDescriptorIndex : public FeatureDescriptorIndex {
     Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
         indices_long(num_query_descriptors, num_eff_neighbors);
 
-#pragma omp parallel num_threads(1)
-    {
-#ifdef _OPENMP
-      omp_set_num_threads(num_threads_);
-#ifdef _MSC_VER
-      omp_set_nested(1);
-#else
-      omp_set_max_active_levels(1);
-#endif
-#endif
-
+    RunWithOpenMPThreads(num_threads_, [&] {
       if (use_ivf_search_params_) {
         faiss::SearchParametersIVF search_params;
         search_params.nprobe = 8;
@@ -141,7 +119,7 @@ class FaissFeatureDescriptorIndex : public FeatureDescriptorIndex {
                        l2_dists.data(),
                        indices_long.data());
       }
-    }
+    });
 
     indices = indices_long.cast<int>();
   }

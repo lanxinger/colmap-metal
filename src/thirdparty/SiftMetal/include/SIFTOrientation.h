@@ -17,6 +17,8 @@ struct SIFTOrientationParameters {
     float delta;
     float lambda;
     float orientationThreshold;
+    int32_t width;
+    int32_t height;
 };
 
 

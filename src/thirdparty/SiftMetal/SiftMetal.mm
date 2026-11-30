@@ -34,7 +34,7 @@
 
 namespace sift_metal {
 
-static constexpr int kMinExtremaCapacity = 4096;
+static constexpr int kMinExtremaCapacity = 65536;
 static constexpr int kMinKeypointCapacity = 4096;
 static constexpr int kMinDescriptorCapacity = 8192;
 
@@ -795,7 +795,8 @@ static NSArray<NSString*>* MetalLibraryCandidatePaths() {
   if (dladdr(reinterpret_cast<const void*>(&MetalLibraryCandidatePaths),
              &imageInfo) != 0 &&
       imageInfo.dli_fname != nullptr) {
-    NSString* imagePath = [NSString stringWithUTF8String:imageInfo.dli_fname];
+    NSString* imagePath = [[NSString stringWithUTF8String:imageInfo.dli_fname]
+        stringByResolvingSymlinksInPath];
     NSString* imageDir = [imagePath stringByDeletingLastPathComponent];
     AddMetalLibraryCandidate(
         paths, [imageDir stringByAppendingPathComponent:@"sift.metallib"]);
@@ -873,8 +874,11 @@ bool SiftMetalExtractorImpl::Init(const Options& opts,
 
   const int requested_descriptor_capacity =
       static_cast<int>(requested_descriptors);
-  extrema_capacity_ =
-      std::max(kMinExtremaCapacity, requested_descriptor_capacity);
+  extrema_capacity_ = static_cast<int>(std::min<int64_t>(
+      std::max<int64_t>(kMinExtremaCapacity,
+                        static_cast<int64_t>(max_num_features) * 8LL),
+      std::numeric_limits<int>::max() /
+          static_cast<int64_t>(sizeof(SIFTInterpolateOutputKeypoint))));
   keypoint_capacity_ =
       std::max(kMinKeypointCapacity, max_num_features);
   descriptor_capacity_ =
@@ -1091,8 +1095,24 @@ void SiftMetalExtractorImpl::SetupOctave(Octave& oct, int o, float delta,
     float sb = sigmas[s];
     float rho = std::sqrt(sb * sb - sa * sa) / delta;
     auto weights = GaussianWeights(rho);
-    const size_t weight_count =
-        std::min(weights.size(), (size_t)CONVOLUTION_WEIGHTS_LENGTH);
+    constexpr size_t kMaxOddWeights =
+        CONVOLUTION_WEIGHTS_LENGTH -
+        ((CONVOLUTION_WEIGHTS_LENGTH % 2 == 0) ? 1 : 0);
+    size_t weight_offset = 0;
+    size_t weight_count = weights.size();
+    if (weight_count > kMaxOddWeights) {
+      weight_offset = (weight_count - kMaxOddWeights) / 2;
+      weight_count = kMaxOddWeights;
+      float weight_sum = 0.0f;
+      for (size_t k = 0; k < weight_count; ++k) {
+        weight_sum += weights[weight_offset + k];
+      }
+      if (weight_sum > 0.0f) {
+        for (size_t k = 0; k < weight_count; ++k) {
+          weights[weight_offset + k] /= weight_sum;
+        }
+      }
+    }
 
     // X pass: read from slice [s-1], write to work slice [0]
     ConvolutionParameters paramsX = {};
@@ -1101,7 +1121,9 @@ void SiftMetalExtractorImpl::SetupOctave(Octave& oct, int o, float delta,
     paramsX.count = static_cast<int32_t>(weight_count);
     paramsX.width = static_cast<int32_t>(w);
     paramsX.height = static_cast<int32_t>(h);
-    std::memcpy(paramsX.weights, weights.data(), weight_count * sizeof(float));
+    std::memcpy(paramsX.weights,
+                weights.data() + weight_offset,
+                weight_count * sizeof(float));
     oct.convPairs[s - 1].paramsX =
         [device_ newBufferWithBytes:&paramsX
                              length:sizeof(ConvolutionParameters)
@@ -1114,7 +1136,9 @@ void SiftMetalExtractorImpl::SetupOctave(Octave& oct, int o, float delta,
     paramsY.count = static_cast<int32_t>(weight_count);
     paramsY.width = static_cast<int32_t>(w);
     paramsY.height = static_cast<int32_t>(h);
-    std::memcpy(paramsY.weights, weights.data(), weight_count * sizeof(float));
+    std::memcpy(paramsY.weights,
+                weights.data() + weight_offset,
+                weight_count * sizeof(float));
     oct.convPairs[s - 1].paramsY =
         [device_ newBufferWithBytes:&paramsY
                              length:sizeof(ConvolutionParameters)
@@ -1139,7 +1163,7 @@ void SiftMetalExtractorImpl::SetupOctave(Octave& oct, int o, float delta,
 
   // Interpolation buffers
   oct.interpolateOutputBuffer =
-      [device_ newBufferWithLength:keypoint_capacity_ *
+      [device_ newBufferWithLength:extrema_capacity_ *
                                        sizeof(SIFTInterpolateOutputKeypoint)
                            options:MTLResourceStorageModeShared];
   oct.interpolateParamsBuffer =
@@ -1393,8 +1417,7 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
     }
     bool encoded = false;
     for (size_t i = 0; i < num_octaves; ++i) {
-      const int extremaCount =
-          std::min(ReadExtremaCount(octaves_[i]), keypoint_capacity_);
+      const int extremaCount = ReadExtremaCount(octaves_[i]);
       extrema_counts[i] = extremaCount;
       if (extremaCount <= 0) continue;
       EncodeInterpolateKeypoints(enc, octaves_[i], extremaCount);
@@ -1406,31 +1429,87 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
     }
   }
 
-  // Stage 2: filter interpolated keypoints and compute orientations.
-  {
-    id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
-    if (!cb) {
-      return false;
-    }
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    if (!enc) {
-      return false;
-    }
-    bool encoded = false;
+  // Read converged keypoints and keep at most max_num_features unique
+  // keypoints (largest scale first) before orientation/descriptor stages.
+  size_t total_keypoints = 0;
+  for (size_t i = 0; i < num_octaves; ++i) {
+    if (extrema_counts[i] <= 0) continue;
+    ReadInterpolatedKeypoints(octaves_[i], extrema_counts[i],
+                              &oct_keypoints[i]);
+    total_keypoints += oct_keypoints[i].size();
+  }
+  if (options_.max_num_features > 0 &&
+      total_keypoints > static_cast<size_t>(options_.max_num_features)) {
+    struct Candidate {
+      float sigma;
+      size_t oct_idx;
+      size_t kp_idx;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(total_keypoints);
     for (size_t i = 0; i < num_octaves; ++i) {
-      if (extrema_counts[i] <= 0) continue;
-      ReadInterpolatedKeypoints(octaves_[i], extrema_counts[i],
-                                &oct_keypoints[i]);
-      if (oct_keypoints[i].empty()) continue;
-      const int count = PrepareOrientationInputs(octaves_[i], oct_keypoints[i]);
-      orientation_counts[i] = count;
-      if (count <= 0) continue;
-      EncodeOrientations(enc, octaves_[i], count);
-      encoded = true;
+      for (size_t j = 0; j < oct_keypoints[i].size(); ++j) {
+        candidates.push_back({oct_keypoints[i][j].keypoint.sigma, i, j});
+      }
     }
-    [enc endEncoding];
-    if (encoded && !CommitAndWait(cb, @"orientation")) {
-      return false;
+    const size_t limit = static_cast<size_t>(options_.max_num_features);
+    std::nth_element(candidates.begin(),
+                     candidates.begin() + limit,
+                     candidates.end(),
+                     [](const Candidate& a, const Candidate& b) {
+                       return a.sigma > b.sigma;
+                     });
+    std::vector<std::vector<size_t>> keep_indices(num_octaves);
+    for (size_t k = 0; k < limit; ++k) {
+      keep_indices[candidates[k].oct_idx].push_back(candidates[k].kp_idx);
+    }
+    for (size_t i = 0; i < num_octaves; ++i) {
+      std::sort(keep_indices[i].begin(), keep_indices[i].end());
+      std::vector<DetectedKeypoint> kept;
+      kept.reserve(keep_indices[i].size());
+      for (const size_t idx : keep_indices[i]) {
+        kept.push_back(oct_keypoints[i][idx]);
+      }
+      oct_keypoints[i] = std::move(kept);
+    }
+  }
+
+  // Stage 2: compute orientations (skipped when upright=true).
+  if (options_.upright) {
+    for (size_t i = 0; i < num_octaves; ++i) {
+      oct_oriented[i].reserve(oct_keypoints[i].size());
+      for (int k = 0; k < static_cast<int>(oct_keypoints[i].size()); ++k) {
+        oct_oriented[i].emplace_back(k, 0.0f);
+      }
+    }
+  } else {
+    {
+      id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
+      if (!cb) {
+        return false;
+      }
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      if (!enc) {
+        return false;
+      }
+      bool encoded = false;
+      for (size_t i = 0; i < num_octaves; ++i) {
+        if (oct_keypoints[i].empty()) continue;
+        const int count = PrepareOrientationInputs(octaves_[i], oct_keypoints[i]);
+        orientation_counts[i] = count;
+        if (count <= 0) continue;
+        EncodeOrientations(enc, octaves_[i], count);
+        encoded = true;
+      }
+      [enc endEncoding];
+      if (encoded && !CommitAndWait(cb, @"orientation")) {
+        return false;
+      }
+    }
+    for (size_t i = 0; i < num_octaves; ++i) {
+      if (orientation_counts[i] <= 0) continue;
+      ReadOrientations(octaves_[i], orientation_counts[i], oct_keypoints[i],
+                       &oct_oriented[i]);
     }
   }
 
@@ -1446,9 +1525,6 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
     }
     bool encoded = false;
     for (size_t i = 0; i < num_octaves; ++i) {
-      if (orientation_counts[i] <= 0) continue;
-      ReadOrientations(octaves_[i], orientation_counts[i], oct_keypoints[i],
-                       &oct_oriented[i]);
       if (oct_oriented[i].empty()) continue;
       const int count = PrepareDescriptorInputs(octaves_[i], oct_keypoints[i],
                                                 oct_oriented[i]);
@@ -1464,46 +1540,16 @@ bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h,
   }
 
   // Stage 4: read back descriptors.
+  size_t total_descriptors = 0;
+  for (size_t i = 0; i < num_octaves; ++i) {
+    total_descriptors += static_cast<size_t>(std::max(0, descriptor_counts[i]));
+  }
+  result->keypoints.reserve(total_descriptors);
+  result->descriptors.reserve(total_descriptors * 128);
   for (size_t i = 0; i < num_octaves; ++i) {
     if (descriptor_counts[i] <= 0) continue;
     ReadDescriptors(octaves_[i], descriptor_counts[i], oct_keypoints[i],
                     oct_oriented[i], result);
-  }
-
-  const int max_num_orientations =
-      options_.upright ? 1 : std::max(1, options_.max_num_orientations);
-  const int descriptor_limit = options_.max_num_features * max_num_orientations;
-
-  // Sort by scale (descending) and truncate after orientation expansion. This
-  // mirrors COLMAP's CPU SIFT semantics, where max_num_features limits detected
-  // keypoints and each keypoint may contribute multiple oriented descriptors.
-  if (descriptor_limit > 0 &&
-      static_cast<int>(result->keypoints.size()) > descriptor_limit) {
-    // Select the descriptor_limit largest-sigma keypoints.
-    std::vector<int> indices(result->keypoints.size());
-    std::iota(indices.begin(), indices.end(), 0);
-    std::nth_element(indices.begin(),
-                     indices.begin() + descriptor_limit,
-                     indices.end(),
-                     [&](int a, int b) {
-                       return result->keypoints[a].sigma >
-                              result->keypoints[b].sigma;
-                     });
-    indices.resize(descriptor_limit);
-    std::sort(indices.begin(), indices.end()); // Restore order.
-
-    std::vector<Keypoint> newKp;
-    std::vector<float> newDesc;
-    newKp.reserve(descriptor_limit);
-    newDesc.reserve(descriptor_limit * 128);
-    for (int idx : indices) {
-      newKp.push_back(result->keypoints[idx]);
-      newDesc.insert(newDesc.end(),
-                     result->descriptors.begin() + idx * 128,
-                     result->descriptors.begin() + (idx + 1) * 128);
-    }
-    result->keypoints = std::move(newKp);
-    result->descriptors = std::move(newDesc);
   }
 
   return true;
@@ -1742,15 +1788,14 @@ int SiftMetalExtractorImpl::PrepareOrientationInputs(
   float delta = oct.delta;
   float lambda = 1.5f;
   float orientThreshold = 0.8f;
-  float minX = 1.0f, minY = 1.0f;
-  float maxX = float(oct.width - 2);
-  float maxY = float(oct.height - 2);
 
   auto* params =
       static_cast<SIFTOrientationParameters*>(oct.orientationParamsBuffer.contents);
   params->delta = delta;
   params->lambda = lambda;
   params->orientationThreshold = orientThreshold;
+  params->width = static_cast<int32_t>(oct.width);
+  params->height = static_cast<int32_t>(oct.height);
 
   auto* orientIn = static_cast<SIFTOrientationKeypoint*>(
       oct.orientationInputBuffer.contents);
@@ -1760,13 +1805,9 @@ int SiftMetalExtractorImpl::PrepareOrientationInputs(
   for (int k = 0; k < num_keypoints && validCount < keypoint_capacity_; ++k) {
     const auto& detected = keypoints[k];
     const auto& kp = detected.keypoint;
-    float x = kp.x / delta;
-    float y = kp.y / delta;
-    float sigma = kp.sigma / delta;
-    float r = std::ceil(3.0f * lambda * sigma);
-
-    if (std::floor(x - r) < minX || std::ceil(x + r) > maxX ||
-        std::floor(y - r) < minY || std::ceil(y + r) > maxY) {
+    const int x = static_cast<int>(std::round(kp.x / delta));
+    const int y = static_cast<int>(std::round(kp.y / delta));
+    if (x < 1 || y < 1 || x >= oct.width - 1 || y >= oct.height - 1) {
       continue;
     }
 
@@ -1919,9 +1960,8 @@ void SiftMetalExtractorImpl::ReadDescriptors(
     finalKp.orientation = dr.theta;
     result->keypoints.push_back(finalKp);
 
-    for (int j = 0; j < 128; ++j) {
-      result->descriptors.push_back(dr.features[j]);
-    }
+    result->descriptors.insert(
+        result->descriptors.end(), dr.features, dr.features + 128);
   }
 }
 

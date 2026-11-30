@@ -10,6 +10,14 @@ extern "C" {
 
 #define CM_SPARSE_ABI_VERSION 1
 
+#ifndef CM_SPARSE_API
+#if defined(__GNUC__) || defined(__clang__)
+#define CM_SPARSE_API __attribute__((visibility("default")))
+#else
+#define CM_SPARSE_API
+#endif
+#endif
+
 typedef struct cm_sparse_job cm_sparse_job;
 
 typedef enum cm_sparse_status {
@@ -111,10 +119,10 @@ typedef struct cm_sparse_result {
   double elapsed_seconds;
 } cm_sparse_result;
 
-uint32_t cm_sparse_abi_version(void);
-cm_sparse_options cm_sparse_default_options(void);
-cm_sparse_pose_refinement_options cm_sparse_default_pose_refinement_options(
-    void);
+CM_SPARSE_API uint32_t cm_sparse_abi_version(void);
+CM_SPARSE_API cm_sparse_options cm_sparse_default_options(void);
+CM_SPARSE_API cm_sparse_pose_refinement_options
+cm_sparse_default_pose_refinement_options(void);
 
 // Creates a single-use job, copying inputs/options/paths synchronously. Output
 // must not exist. A successful job atomically publishes images/ and sparse/0/.
@@ -125,14 +133,15 @@ cm_sparse_pose_refinement_options cm_sparse_default_pose_refinement_options(
 // are JPEG/PNG/HEIC, at most 16 MP, and 32..8192 pixels per axis. Published
 // filenames preserve capture-array order; only the largest connected model and
 // its registered images are exported.
-cm_sparse_status cm_sparse_job_create(const cm_sparse_image* images,
-                                      size_t image_count,
-                                      const cm_sparse_options* options,
-                                      const char* output_path,
-                                      const char* metallib_path,
-                                      cm_sparse_job** job,
-                                      char* error_buffer,
-                                      size_t error_capacity);
+CM_SPARSE_API cm_sparse_status cm_sparse_job_create(
+    const cm_sparse_image* images,
+    size_t image_count,
+    const cm_sparse_options* options,
+    const char* output_path,
+    const char* metallib_path,
+    cm_sparse_job** job,
+    char* error_buffer,
+    size_t error_capacity);
 
 // Refines known poses through feature matching, fixed-pose triangulation, then
 // bundle adjustment. At least three inputs are required; all inputs and poses
@@ -144,7 +153,7 @@ cm_sparse_status cm_sparse_job_create(const cm_sparse_image* images,
 // separately. Other cameras retain their input poses. A failed solve,
 // insufficient supported cameras, or excessive correction rejects the candidate.
 // Successful output retains all input images and fixed camera calibrations.
-cm_sparse_status cm_sparse_job_create_with_poses(
+CM_SPARSE_API cm_sparse_status cm_sparse_job_create_with_poses(
     const cm_sparse_image* images,
     const cm_sparse_pose* poses,
     size_t image_count,
@@ -159,25 +168,25 @@ cm_sparse_status cm_sparse_job_create_with_poses(
 // Call after a successful known-pose run, before destroying the job. Copies
 // poses in original input order. pose_count must equal the input image count.
 // Returns INVALID_ARGUMENT for a failed/unfinished/ordinary job or wrong count.
-cm_sparse_status cm_sparse_job_copy_refined_poses(const cm_sparse_job* job,
-                                                  cm_sparse_pose* poses,
-                                                  size_t pose_count);
+CM_SPARSE_API cm_sparse_status cm_sparse_job_copy_refined_poses(
+    const cm_sparse_job* job, cm_sparse_pose* poses, size_t pose_count);
 
 // Synchronous; call on a dedicated background executor. Only one run may use a
 // job. result is populated only on success. No C++ exception crosses this API.
 // Only one job can run process-wide; a concurrent run returns RESOURCE_ERROR.
-cm_sparse_status cm_sparse_job_run(cm_sparse_job* job,
-                                   cm_sparse_progress_callback progress,
-                                   void* context,
-                                   cm_sparse_result* result);
+CM_SPARSE_API cm_sparse_status
+cm_sparse_job_run(cm_sparse_job* job,
+                  cm_sparse_progress_callback progress,
+                  void* context,
+                  cm_sparse_result* result);
 // Thread-safe, cooperative cancellation. A submitted Metal command completes
 // before cancellation is observed. Mapping also propagates stop to Ceres BA.
-void cm_sparse_job_cancel(cm_sparse_job* job);
+CM_SPARSE_API void cm_sparse_job_cancel(cm_sparse_job* job);
 // Read after run returns; pointer remains valid until destruction.
-const char* cm_sparse_job_error(const cm_sparse_job* job);
+CM_SPARSE_API const char* cm_sparse_job_error(const cm_sparse_job* job);
 // Caller must wait for run to return before destruction. Never call in
 // callback.
-void cm_sparse_job_destroy(cm_sparse_job* job);
+CM_SPARSE_API void cm_sparse_job_destroy(cm_sparse_job* job);
 
 #ifdef __cplusplus
 }

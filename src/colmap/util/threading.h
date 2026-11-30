@@ -15,6 +15,10 @@
 #include <thread>
 #include <type_traits>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace colmap {
 
 #ifdef __clang__
@@ -336,6 +340,37 @@ class JobQueue {
 // Return the number of logical CPU cores if num_threads <= 0,
 // otherwise return the input value of num_threads.
 int GetEffectiveNumThreads(int num_threads);
+
+// Run a functor inside an isolated single-thread OpenMP region whose inner
+// parallelism is bounded by GetEffectiveNumThreads(num_threads), without
+// mutating the caller's OpenMP settings and safely propagating C++ exceptions
+// out of the OpenMP region.
+template <typename Func>
+void RunWithOpenMPThreads([[maybe_unused]] const int num_threads,
+                          const Func& func) {
+  std::exception_ptr error;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(1)
+#endif
+  {
+#ifdef _OPENMP
+    omp_set_num_threads(GetEffectiveNumThreads(num_threads));
+#ifdef _MSC_VER
+    omp_set_nested(1);
+#else
+    omp_set_max_active_levels(1);
+#endif
+#endif
+    try {
+      func();
+    } catch (...) {
+      error = std::current_exception();
+    }
+  }
+  if (error) {
+    std::rethrow_exception(error);
+  }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 // Implementation

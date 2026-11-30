@@ -233,19 +233,20 @@ void RefineKnownPoses(
   ba.ceres->solver_options.dense_linear_algebra_library_type = ceres::EIGEN;
   ba.ceres->solver_options.logging_type = ceres::SILENT;
 
-  reconstruction.UpdatePoint3DErrors();
-  const double before = reconstruction.ComputeMeanReprojectionError();
-  Check(std::isfinite(before), "Invalid initial reprojection error");
   auto adjuster =
       colmap::CreateDefaultBundleAdjuster(ba, config, reconstruction);
   const auto summary = adjuster->Solve();
   check_stop();
   Check(summary && summary->IsSolutionUsable(),
         "Known-pose bundle adjustment failed");
-  reconstruction.UpdatePoint3DErrors();
-  const double after = reconstruction.ComputeMeanReprojectionError();
-  Check(std::isfinite(after) && after <= before + 1e-6,
-        "Known-pose refinement increased reprojection error");
+  const auto* ceres_summary =
+      dynamic_cast<const colmap::CeresBundleAdjustmentSummary*>(summary.get());
+  Check(ceres_summary != nullptr &&
+            std::isfinite(ceres_summary->ceres_summary.initial_cost) &&
+            std::isfinite(ceres_summary->ceres_summary.final_cost) &&
+            ceres_summary->ceres_summary.final_cost <=
+                ceres_summary->ceres_summary.initial_cost + 1e-6,
+        "Known-pose refinement increased bundle adjustment cost");
 
   // Approximate input poses can put valid tracks outside the strict pixel
   // threshold. Apply it only after poses and points have been refined jointly,
@@ -254,6 +255,8 @@ void RefineKnownPoses(
   CleanTracks(reconstruction, check_if_stopped);
   check_stop();
   reconstruction.UpdatePoint3DErrors();
+  Check(std::isfinite(reconstruction.ComputeMeanReprojectionError()),
+        "Invalid refined reprojection error");
   Check(LargestSupportedBlock(reconstruction, image_ids) == component,
         "Refinement changed the supported camera group");
   for (size_t i = 0; i < image_ids.size(); ++i) {
@@ -300,6 +303,7 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineKnownPoses(
   pipeline_options->random_seed = 0;
   pipeline_options->load_all_images = true;
   pipeline_options->fix_existing_frames = true;
+  pipeline_options->extract_colors = false;
   pipeline_options->ba_refine_focal_length = false;
   pipeline_options->ba_refine_principal_point = false;
   pipeline_options->ba_refine_extra_params = false;
@@ -350,6 +354,10 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineKnownPoses(
   check_stop();
   Check(reconstruction->NumRegImages() == image_ids.size(),
         "Known-pose refinement did not retain every input image");
+  if (!image_path.empty()) {
+    reconstruction->ExtractColorsForAllImages(image_path, num_threads);
+  }
+  check_stop();
   return reconstruction;
 }
 }  // namespace colmap_sparse

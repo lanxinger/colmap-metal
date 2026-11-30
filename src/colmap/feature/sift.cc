@@ -5,6 +5,7 @@
 #include "colmap/feature/utils.h"
 #include "colmap/geometry/essential_matrix.h"
 #include "colmap/math/math.h"
+#include "colmap/util/cache.h"
 #include "colmap/util/cuda.h"
 #include "colmap/util/file.h"
 #include "colmap/util/logging.h"
@@ -766,6 +767,9 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
   explicit SiftMetalFeatureExtractor(const FeatureExtractionOptions& options)
       : options_(options) {
     THROW_CHECK(options_.Check());
+    if (options_.sift->darkness_adaptivity) {
+      WarnDarknessAdaptivityNotAvailable();
+    }
   }
 
   static std::unique_ptr<FeatureExtractor> Create(
@@ -1445,18 +1449,32 @@ std::array<float, 9> ToRowMajorArray(const Eigen::Matrix3f& matrix) {
 }
 
 void ConvertMetalMatches(const std::vector<sift_metal::MatchResult>& input,
+                         int max_num_matches,
                          FeatureMatches* output) {
   output->clear();
-  output->reserve(input.size());
-  for (const auto& match : input) {
-    output->push_back(FeatureMatch{match.index1, match.index2});
+  if (max_num_matches <= 0) {
+    return;
+  }
+  const size_t num_matches =
+      std::min(input.size(), static_cast<size_t>(max_num_matches));
+  output->reserve(num_matches);
+  for (size_t i = 0; i < num_matches; ++i) {
+    output->push_back(FeatureMatch{input[i].index1, input[i].index2});
   }
 }
 
 class SiftMetalFeatureMatcher : public FeatureMatcher {
  public:
   explicit SiftMetalFeatureMatcher(const FeatureMatchingOptions& options)
-      : options_(options) {
+      : options_(options),
+        raw_metal_keypoint_cache_(
+            512,
+            [](image_t) {
+              return std::make_shared<MetalKeypointCacheEntry>();
+            }),
+        tangent_metal_keypoint_cache_(512, [](image_t) {
+          return std::make_shared<MetalCamRayCacheEntry>();
+        }) {
     THROW_CHECK(options_.sift->Check());
   }
 
@@ -1480,7 +1498,7 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
     ThrowCheckFeatureTypesMatch(image1, image2);
 
     matches->clear();
-    if (image1.descriptors->data.rows() == 0 ||
+    if (options_.max_num_matches <= 0 || image1.descriptors->data.rows() == 0 ||
         image2.descriptors->data.rows() == 0) {
       return;
     }
@@ -1498,7 +1516,7 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
       LOG(ERROR) << "Metal SIFT feature matching failed";
       return;
     }
-    ConvertMetalMatches(metal_matches_, matches);
+    ConvertMetalMatches(metal_matches_, options_.max_num_matches, matches);
   }
 
   void MatchGuided(const double max_error,
@@ -1509,7 +1527,7 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
     ThrowCheckFeatureTypesMatch(image1, image2, /*check_keypoints=*/true);
 
     two_view_geometry->inlier_matches.clear();
-    if (image1.descriptors->data.rows() == 0 ||
+    if (options_.max_num_matches <= 0 || image1.descriptors->data.rows() == 0 ||
         image2.descriptors->data.rows() == 0) {
       return;
     }
@@ -1603,7 +1621,9 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
       LOG(ERROR) << "Metal guided SIFT feature matching failed";
       return;
     }
-    ConvertMetalMatches(metal_matches_, &two_view_geometry->inlier_matches);
+    ConvertMetalMatches(metal_matches_,
+                        options_.max_num_matches,
+                        &two_view_geometry->inlier_matches);
   }
 
  private:
@@ -1630,19 +1650,19 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
       return *scratch;
     }
 
-    MetalKeypointCacheEntry& entry = raw_metal_keypoint_cache_[image.image_id];
+    auto entry = raw_metal_keypoint_cache_.Get(image.image_id);
     const FeatureKeypoints* keypoints = image.keypoints.get();
     const uint64_t keypoints_hash = HashFeatureKeypoints(*keypoints);
-    if (entry.source_keypoints != keypoints ||
-        entry.num_keypoints != keypoints->size() ||
-        entry.keypoints_hash != keypoints_hash) {
-      ToMetalMatchKeypoints(*keypoints, &entry.keypoints);
-      entry.source_keypoints = keypoints;
-      entry.num_keypoints = keypoints->size();
-      entry.keypoints_hash = keypoints_hash;
-      entry.camera_hash = 0;
+    if (entry->source_keypoints != keypoints ||
+        entry->num_keypoints != keypoints->size() ||
+        entry->keypoints_hash != keypoints_hash) {
+      ToMetalMatchKeypoints(*keypoints, &entry->keypoints);
+      entry->source_keypoints = keypoints;
+      entry->num_keypoints = keypoints->size();
+      entry->keypoints_hash = keypoints_hash;
+      entry->camera_hash = 0;
     }
-    return entry.keypoints;
+    return entry->keypoints;
   }
 
   const std::vector<sift_metal::MatchCamRayWithJac>& GetTangentMetalCamRays(
@@ -1654,22 +1674,21 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
       return *scratch;
     }
 
-    MetalCamRayCacheEntry& entry =
-        tangent_metal_keypoint_cache_[image.image_id];
+    auto entry = tangent_metal_keypoint_cache_.Get(image.image_id);
     const FeatureKeypoints* keypoints = image.keypoints.get();
     const uint64_t keypoints_hash = HashFeatureKeypoints(*keypoints);
     const uint64_t camera_hash = HashCameraForNormalization(camera);
-    if (entry.source_keypoints != keypoints ||
-        entry.num_keypoints != keypoints->size() ||
-        entry.keypoints_hash != keypoints_hash ||
-        entry.camera_hash != camera_hash) {
-      ToMetalMatchCamRaysWithJac(camera, *image.keypoints, &entry.cam_rays);
-      entry.source_keypoints = keypoints;
-      entry.num_keypoints = keypoints->size();
-      entry.keypoints_hash = keypoints_hash;
-      entry.camera_hash = camera_hash;
+    if (entry->source_keypoints != keypoints ||
+        entry->num_keypoints != keypoints->size() ||
+        entry->keypoints_hash != keypoints_hash ||
+        entry->camera_hash != camera_hash) {
+      ToMetalMatchCamRaysWithJac(camera, *image.keypoints, &entry->cam_rays);
+      entry->source_keypoints = keypoints;
+      entry->num_keypoints = keypoints->size();
+      entry->keypoints_hash = keypoints_hash;
+      entry->camera_hash = camera_hash;
     }
-    return entry.cam_rays;
+    return entry->cam_rays;
   }
 
   const FeatureMatchingOptions options_;
@@ -1679,8 +1698,8 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
   std::vector<sift_metal::MatchKeypoint> metal_keypoints2_;
   std::vector<sift_metal::MatchCamRayWithJac> metal_cam_rays1_;
   std::vector<sift_metal::MatchCamRayWithJac> metal_cam_rays2_;
-  std::map<image_t, MetalKeypointCacheEntry> raw_metal_keypoint_cache_;
-  std::map<image_t, MetalCamRayCacheEntry> tangent_metal_keypoint_cache_;
+  LRUCache<image_t, MetalKeypointCacheEntry> raw_metal_keypoint_cache_;
+  LRUCache<image_t, MetalCamRayCacheEntry> tangent_metal_keypoint_cache_;
 };
 #endif  // COLMAP_METAL_ENABLED
 

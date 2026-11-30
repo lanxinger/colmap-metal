@@ -76,8 +76,8 @@ static bool RejectByGuidedGeometry(
                dot(jacobian2Col0, eRay1),
                dot(jacobian2Col1, eRay1));
     const float denominator = dot(pixelGradient, pixelGradient);
-    return denominator <= 0.0f ||
-           numerator * numerator > params.maxResidual * denominator;
+    return !(denominator > 0.0f) ||
+           !(numerator * numerator <= params.maxResidual * denominator);
   }
 
   const SIFTMatcherKeypoint kp1 =
@@ -99,17 +99,17 @@ static bool RejectByGuidedGeometry(
     const float nom = dot(p2, line1);
     const float denomSq = line1.x * line1.x + line1.y * line1.y +
                           line2.x * line2.x + line2.y * line2.y;
-    return nom * nom > params.maxResidual * denomSq;
+    return !(denomSq > 0.0f) || !(nom * nom <= params.maxResidual * denomSq);
   }
 
   if (params.guidedGeometry == SIFT_MATCHER_GUIDED_HOMOGRAPHY) {
     const float3 projected = Transform3x3(params, kp1.x, kp1.y);
-    if (abs(projected.z) <= 1e-12f) {
+    if (!(abs(projected.z) > 1e-12f)) {
       return true;
     }
     const float2 reproj = projected.xy / projected.z;
     const float2 delta = reproj - float2(kp2.x, kp2.y);
-    return dot(delta, delta) > params.maxResidual;
+    return !(dot(delta, delta) <= params.maxResidual);
   }
 
   return true;
@@ -259,6 +259,9 @@ kernel void siftMatchBest(
         }
       }
 
+      if (params.numDescriptors2 >= 2 && secondBestIdx < 0) {
+        secondBestScore = kSqSiftDescriptorNorm;
+      }
       const bool accepted = bestIdx >= 0 &&
                             bestScore <= params.maxL2Distance &&
                             bestScore <

@@ -974,7 +974,7 @@ void IncrementalPipeline::TriangulateReconstruction(
 
   reconstruction->UpdatePoint3DErrors();
 
-  if (!CheckIfStopped()) {
+  if (options_->extract_colors && !CheckIfStopped()) {
     LOG(INFO) << "Extracting colors";
     reconstruction->ExtractColorsForAllImages(options_->image_path,
                                               options_->num_threads);

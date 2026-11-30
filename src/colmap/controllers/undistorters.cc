@@ -2,6 +2,9 @@
 
 #include "colmap/controllers/undistorters.h"
 
+#if defined(COLMAP_METAL_ENABLED)
+#include "colmap/image/warp_metal.h"
+#endif
 #include "colmap/scene/reconstruction_io.h"
 #include "colmap/sensor/models.h"
 #include "colmap/util/hash_containers.h"
@@ -13,6 +16,14 @@
 
 namespace colmap {
 namespace {
+
+struct MetalWarpCacheScopeGuard {
+  ~MetalWarpCacheScopeGuard() {
+#if defined(COLMAP_METAL_ENABLED)
+    internal::ClearMetalWarpCache();
+#endif
+  }
+};
 
 void MaybeSetJpegQuality(const std::filesystem::path& path,
                          Bitmap& bitmap,
@@ -158,6 +169,7 @@ void COLMAPUndistorter::Run() {
                                              : options_.image_ids;
   const size_t num_images = image_ids.size();
 
+  MetalWarpCacheScopeGuard metal_warp_cache_guard;
   ThreadPool thread_pool(options_.num_threads);
   std::vector<std::shared_future<bool>> futures;
   futures.reserve(num_images);
@@ -311,6 +323,7 @@ void PMVSUndistorter::Run() {
   CreateDirIfNotExists(output_path_ / "pmvs" / "visualize");
   CreateDirIfNotExists(output_path_ / "pmvs" / "models");
 
+  MetalWarpCacheScopeGuard metal_warp_cache_guard;
   ThreadPool thread_pool(options_.num_threads);
   std::vector<std::shared_future<bool>> futures;
   futures.reserve(reconstruction_.NumRegImages());
@@ -557,6 +570,7 @@ void CMPMVSUndistorter::Run() {
   Timer run_timer;
   run_timer.Start();
 
+  MetalWarpCacheScopeGuard metal_warp_cache_guard;
   ThreadPool thread_pool(options_.num_threads);
   std::vector<std::shared_future<bool>> futures;
   futures.reserve(reconstruction_.NumRegImages());
@@ -637,6 +651,7 @@ void StandaloneImageUndistorter::Run() {
                          /*recursive=*/true);
   }
 
+  MetalWarpCacheScopeGuard metal_warp_cache_guard;
   ThreadPool thread_pool(options_.num_threads);
   std::vector<std::shared_future<bool>> futures;
   const size_t num_images = options_.image_names_and_cameras.size();
@@ -717,6 +732,7 @@ void StereoImageRectifier::Run() {
   Timer run_timer;
   run_timer.Start();
 
+  MetalWarpCacheScopeGuard metal_warp_cache_guard;
   ThreadPool thread_pool(options_.num_threads);
   std::vector<std::shared_future<void>> futures;
   futures.reserve(options_.stereo_pairs.size());

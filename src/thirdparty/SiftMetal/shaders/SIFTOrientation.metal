@@ -29,7 +29,8 @@ static float orientationFromBin(float bin) {
 
 
 static float interpolatePeak(float h1, float h2, float h3) {
-    return (h1 - h3) / (2 * (h1 + h3 - 2 * h2));
+    const float denom = 2.0f * (h1 + h3 - 2.0f * h2);
+    return (abs(denom) > 1e-12f && isfinite(denom)) ? (h1 - h3) / denom : 0.0f;
 }
 
 
@@ -127,6 +128,12 @@ kernel void siftOrientation(
     for (int idx = int(tid); idx < sampleCount; idx += numThreads) {
         const int i = (idx % side) - r;
         const int j = (idx / side) - r;
+        const int sx = x + i;
+        const int sy = y + j;
+        if (sx < 1 || sy < 1 ||
+            sx >= parameters.width - 1 || sy >= parameters.height - 1) {
+            continue;
+        }
 
         // Gaussian weighting
         float u = (float)i / sigma;
@@ -137,13 +144,17 @@ kernel void siftOrientation(
         // Gradient orientation, computed on the fly from the
         // Gaussian scale-space image.
         float2 gradient = siftGradientAt(
-            gaussianTextures, x + i, y + j, uint(keypoint.scale));
+            gaussianTextures, sx, sy, uint(keypoint.scale),
+            parameters.width, parameters.height);
         float orientation = gradient.x;
+        if (orientation < 0.0f) {
+            orientation += 2.0f * M_PI_F;
+        }
         float magnitude = gradient.y;
 
         // Add to histogram
         float t = orientation / (2 * M_PI_F);
-        int bin = round(t * (float)bins);
+        int bin = int(round(t * (float)bins));
         if (bin < 0) {
             bin += bins;
         }

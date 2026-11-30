@@ -13,27 +13,25 @@
 using namespace metal;
 
 static inline int symmetrizedCoordinates(int i, int l) {
-    int ll = 2 * l;
-    i = (i + ll) % (ll);
-    if (i > l - 1){
-        i = ll - 1 - i;
+    const int ll = 2 * l;
+    int m = i % ll;
+    if (m < 0) {
+        m += ll;
     }
-    return i;
+    return m > l - 1 ? ll - 1 - m : m;
 }
 
 // Computes the SIFT gradient (orientation, magnitude) at a pixel of a
-// Gaussian scale-space slice, using the same central differences and
-// atan2(tx, ty) convention the orientation and descriptor kernels consume.
-// Computing this on the fly is cheaper than precomputing gradients for the
-// whole pyramid: only small windows around keypoints are ever sampled.
+// Gaussian scale-space slice using central differences and COLMAP/VLFeat's
+// atan2(ty, tx) convention within logical bounds [w, h].
 static inline float2 siftGradientAt(
     texture2d_array<float, access::read> tex,
     int x,
     int y,
-    uint slice
+    uint slice,
+    int w,
+    int h
 ) {
-    const int w = tex.get_width();
-    const int h = tex.get_height();
     const uint px = uint(symmetrizedCoordinates(x + 1, w));
     const uint mx = uint(symmetrizedCoordinates(x - 1, w));
     const uint py = uint(symmetrizedCoordinates(y + 1, h));
@@ -44,32 +42,28 @@ static inline float2 siftGradientAt(
     const float cmy = tex.read(uint2(uint(x), my), slice).r;
     const float tx = (cpx - cmx) * 0.5;
     const float ty = (cpy - cmy) * 0.5;
-    return float2(atan2(tx, ty), sqrt(tx * tx + ty * ty));
+    return float2(atan2(ty, tx), sqrt(tx * tx + ty * ty));
 }
 
-//constant float3x3 identity = float3x3(
-//    float3(1, 0, 0),
-//    float3(0, 1, 0),
-//    float3(0, 0, 1)
-//);
-
-// Computes the inverse of a 3x3 matrix using the cross product and
-// triple product.
-// https://en.wikipedia.org/wiki/Invertible_matrix#Inversion_of_3_×_3_matrices
-// See: https://www.onlinemathstutor.org/post/3x3_inverses
-static inline float3x3 invert(const float3x3 input) {
+// Computes the inverse of a symmetric 3x3 matrix using the cross product and
+// triple product. Returns false if the matrix is singular.
+static inline bool invertSymmetric(const float3x3 input, thread float3x3& out) {
     const float3 x0 = input[0];
     const float3 x1 = input[1];
     const float3 x2 = input[2];
 
-    const float d = determinant(input); // dot(x0, cross(x1, x2));
+    const float d = determinant(input);
+    if (!(abs(d) > 1e-12f) || !isfinite(d)) {
+        return false;
+    }
 
     const float3x3 cp = float3x3(
         cross(x1, x2),
         cross(x2, x0),
         cross(x0, x1)
     );
-    return (1.0 / d) * cp;
+    out = (1.0f / d) * cp;
+    return true;
 }
 
 // https://github.com/markkilgard/glut/blob/master/lib/gle/vvector.h

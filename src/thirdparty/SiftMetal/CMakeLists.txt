@@ -34,12 +34,17 @@ set(METALLIB_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sift.metallib")
 
 # Compile each .metal to .air, then link into .metallib.
 set(AIR_FILES)
+set(METAL_FLAGS -fno-fast-math)
+if(CMAKE_OSX_DEPLOYMENT_TARGET)
+    list(APPEND METAL_FLAGS "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif()
 foreach(SHADER ${METAL_SHADERS})
     get_filename_component(SHADER_NAME ${SHADER} NAME_WE)
     set(AIR_FILE "${CMAKE_CURRENT_BINARY_DIR}/${SHADER_NAME}.air")
     add_custom_command(
         OUTPUT ${AIR_FILE}
         COMMAND xcrun -sdk macosx metal
+            ${METAL_FLAGS}
             -c ${SHADER}
             -o ${AIR_FILE}
             -I ${SIFT_METAL_INCLUDE_DIR}

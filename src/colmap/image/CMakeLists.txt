@@ -29,6 +29,7 @@ if(METAL_ENABLED)
     add_custom_command(
         OUTPUT ${IMAGE_WARP_METAL_AIR}
         COMMAND xcrun -sdk macosx metal
+            -fno-fast-math
             -c ${IMAGE_WARP_METAL_SHADER}
             -o ${IMAGE_WARP_METAL_AIR}
         DEPENDS ${IMAGE_WARP_METAL_SHADER}

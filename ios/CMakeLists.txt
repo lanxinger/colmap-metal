@@ -213,7 +213,7 @@ foreach(shader IN LISTS metal_shaders)
   set(air "${CMAKE_CURRENT_BINARY_DIR}/metal/${shader}.air")
   add_custom_command(OUTPUT "${air}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/metal"
-    COMMAND xcrun -sdk "${metal_sdk}" metal "${metal_minimum}"
+    COMMAND xcrun -sdk "${metal_sdk}" metal "${metal_minimum}" -fno-fast-math
             -c "${metal_source_dir}/shaders/${shader}.metal" -o "${air}"
             -I "${metal_source_dir}/include" -I "${metal_source_dir}/shaders"
     DEPENDS "${metal_source_dir}/shaders/${shader}.metal" ${metal_headers}

@@ -115,18 +115,23 @@ kernel void siftDescriptors(
         cell[b] = 0;
     }
 
+    const int cx = int(round(px));
+    const int cy = int(round(py));
+
     for (int j = -radius; j <= +radius; j++) {
         for (int i = -radius; i <= +radius; i++) {
-            const int sampleX = int(px + j);
-            const int sampleY = int(py + i);
+            const int sampleX = cx + j;
+            const int sampleY = cy + i;
             if (sampleX < 1 || sampleY < 1 ||
                 sampleX >= parameters.width - 1 ||
                 sampleY >= parameters.height - 1) {
                 continue;
             }
 
-            float rx = ((float)j * cosT - (float)i * sinT) / histogramWidth;
-            float ry = ((float)j * sinT + (float)i * cosT) / histogramWidth;
+            const float dx = (float)sampleX - px;
+            const float dy = (float)sampleY - py;
+            float rx = (cosT * dx + sinT * dy) / histogramWidth;
+            float ry = (-sinT * dx + cosT * dy) / histogramWidth;
             float bx = rx + (float)(d / 2) - 0.5;
             float by = ry + (float)(d / 2) - 0.5;
             if (!isfinite(bx) || !isfinite(by)) {
@@ -141,11 +146,14 @@ kernel void siftDescriptors(
             }
 
             float2 g = siftGradientAt(
-                gaussianTextures, sampleX, sampleY, uint(input.scale));
+                gaussianTextures, sampleX, sampleY, uint(input.scale),
+                parameters.width, parameters.height);
             if (!all(isfinite(g)) || g.g <= 0.0f) {
                 continue;
             }
-            float orientation = g.r - input.theta;
+            // Use UBC / SiftGPU relative orientation (angle0 - angle) so
+            // descriptors match CPU TransformVLFeatToUBCFeatureDescriptors.
+            float orientation = input.theta - g.r;
             float magnitude = g.g;
             while (orientation < 0) {
                 orientation += tau;

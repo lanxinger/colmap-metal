@@ -278,6 +278,9 @@ void GuideMatches(sift_metal::SiftMetalMatcher& matcher,
   std::array<float, 9> packed;
   for (int r = 0; r < 3; ++r)
     for (int c = 0; c < 3; ++c) packed[3 * r + c] = matrix(r, c);
+  if (!std::all_of(packed.begin(), packed.end(), [](float value) { return std::isfinite(value); })) {
+    return;
+  }
   std::vector<sift_metal::MatchResult> matches;
   bool matched;
   if (essential) {
@@ -677,7 +680,10 @@ cm_sparse_status cm_sparse_job_create(const cm_sparse_image* images,
     auto job = std::make_unique<cm_sparse_job>();
     job->options = *options;
     job->pairs = MakePairs(image_count, *options);
-    const fs::path requested = fs::absolute(output_path).lexically_normal();
+    fs::path requested = fs::absolute(output_path).lexically_normal();
+    if (requested.filename().empty() && requested.has_parent_path()) {
+      requested = requested.parent_path();
+    }
     Require(!requested.filename().empty() && fs::is_directory(requested.parent_path()),
             CM_SPARSE_INVALID_ARGUMENT,
             "Output parent directory must exist");
@@ -704,12 +710,20 @@ cm_sparse_status cm_sparse_job_create(const cm_sparse_image* images,
                            it->second.params == input.camera.params),
               CM_SPARSE_INVALID_ARGUMENT,
               "Images sharing calibration_id have different calibration");
-      std::string extension = input.path.extension().string();
-      std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) {
-        return std::tolower(c);
-      });
-      Require(extension == ".jpg" || extension == ".jpeg" || extension == ".png" ||
-                  extension == ".heic",
+      auto lower_extension = [](const fs::path& file_path) {
+        std::string ext = file_path.extension().string();
+        std::transform(
+            ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+        return ext;
+      };
+      auto is_supported_extension = [](const std::string& ext) {
+        return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".heic";
+      };
+      std::string extension = lower_extension(fs::path(images[i].path));
+      if (!is_supported_extension(extension)) {
+        extension = lower_extension(input.path);
+      }
+      Require(is_supported_extension(extension),
               CM_SPARSE_INVALID_ARGUMENT,
               "Supported image extensions: jpg, jpeg, png, heic");
       char name[32];
@@ -751,10 +765,13 @@ cm_sparse_status cm_sparse_job_create_with_poses(
   if (output) *output = nullptr;
   CopyError("", error_buffer, error_capacity);
   try {
-    Require(output && poses && options && refinement_options && image_count >= 3 &&
-                options->refine_intrinsics == 0,
+    Require(output && poses && options && refinement_options && image_count >= 3,
             CM_SPARSE_INVALID_ARGUMENT,
-            "Known-pose refinement needs at least three poses and fixed intrinsics");
+            "Known-pose refinement needs at least three poses and required arguments");
+    ValidateOptions(*options);
+    Require(options->refine_intrinsics == 0,
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Known-pose refinement requires fixed intrinsics");
     ValidateRefinementOptions(*refinement_options);
     cm_sparse_job* created = nullptr;
     const auto status = cm_sparse_job_create(images,

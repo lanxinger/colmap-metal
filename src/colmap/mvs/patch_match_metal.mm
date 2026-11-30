@@ -106,6 +106,14 @@ id<MTLLibrary> GetLibrary(id<MTLDevice> device, PipelineCache& cache) {
   }
 
   MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+  if (@available(macOS 15.0, *)) {
+    options.mathMode = MTLMathModeSafe;
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+  }
   if (@available(macOS 11.0, *)) {
     options.languageVersion = MTLLanguageVersion2_3;
   }
@@ -385,9 +393,16 @@ PatchMatchMetal::Impl::Impl(const PatchMatchOptions& options,
 }
 
 id<MTLBuffer> PatchMatchMetal::Impl::NewBuffer(const size_t num_bytes) const {
+  const size_t alloc_bytes = std::max<size_t>(num_bytes, 4);
+  if (@available(macOS 10.14, *)) {
+    THROW_CHECK_LE(alloc_bytes, static_cast<size_t>(device_.maxBufferLength))
+        << "Requested Metal buffer size (" << alloc_bytes / (1024.0 * 1024.0)
+        << " MB) exceeds device maxBufferLength ("
+        << device_.maxBufferLength / (1024.0 * 1024.0) << " MB).";
+  }
   // The contents of new buffers are zero.
   id<MTLBuffer> buffer =
-      [device_ newBufferWithLength:std::max<size_t>(num_bytes, 4)
+      [device_ newBufferWithLength:alloc_bytes
                            options:MTLResourceStorageModeShared];
   THROW_CHECK(buffer != nil)
       << "Failed to allocate " << num_bytes / (1024.0 * 1024.0)
@@ -447,34 +462,36 @@ void PatchMatchMetal::Impl::InitSourceImages() {
 
   // Use 256-byte row alignment for buffer-to-texture copies on every GPU
   // family. NewBuffer clears padding outside each image to zero.
-  const size_t bytes_per_row = (src_width_ + 255) / 256 * 256;
-  const size_t bytes_per_image = bytes_per_row * src_height_;
-  id<MTLBuffer> staging = NewBuffer(bytes_per_image * num_src_images);
-  uint8_t* staging_data = static_cast<uint8_t*>(staging.contents);
-  for (size_t i = 0; i < num_src_images; ++i) {
-    const Image& image = problem_.images->at(problem_.src_image_idxs[i]);
-    const uint8_t* src = image.GetBitmap().RowMajorData().data();
-    uint8_t* dest = staging_data + i * bytes_per_image;
-    for (size_t r = 0; r < image.GetHeight(); ++r) {
-      std::memcpy(dest, src + r * image.GetWidth(), image.GetWidth());
-      dest += bytes_per_row;
+  @autoreleasepool {
+    const size_t bytes_per_row = (src_width_ + 255) / 256 * 256;
+    const size_t bytes_per_image = bytes_per_row * src_height_;
+    id<MTLBuffer> staging = NewBuffer(bytes_per_image * num_src_images);
+    uint8_t* staging_data = static_cast<uint8_t*>(staging.contents);
+    for (size_t i = 0; i < num_src_images; ++i) {
+      const Image& image = problem_.images->at(problem_.src_image_idxs[i]);
+      const uint8_t* src = image.GetBitmap().RowMajorData().data();
+      uint8_t* dest = staging_data + i * bytes_per_image;
+      for (size_t r = 0; r < image.GetHeight(); ++r) {
+        std::memcpy(dest, src + r * image.GetWidth(), image.GetWidth());
+        dest += bytes_per_row;
+      }
     }
+    id<MTLCommandBuffer> upload = [queue_ commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [upload blitCommandEncoder];
+    for (size_t i = 0; i < num_src_images; ++i) {
+      [blit copyFromBuffer:staging
+                 sourceOffset:i * bytes_per_image
+            sourceBytesPerRow:bytes_per_row
+          sourceBytesPerImage:bytes_per_image
+                   sourceSize:MTLSizeMake(src_width_, src_height_, 1)
+                    toTexture:src_images_texture_
+             destinationSlice:i
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+    [blit endEncoding];
+    CommitAndWait(upload, "source image upload");
   }
-  id<MTLCommandBuffer> upload = [queue_ commandBuffer];
-  id<MTLBlitCommandEncoder> blit = [upload blitCommandEncoder];
-  for (size_t i = 0; i < num_src_images; ++i) {
-    [blit copyFromBuffer:staging
-               sourceOffset:i * bytes_per_image
-          sourceBytesPerRow:bytes_per_row
-        sourceBytesPerImage:bytes_per_image
-                 sourceSize:MTLSizeMake(src_width_, src_height_, 1)
-                  toTexture:src_images_texture_
-           destinationSlice:i
-           destinationLevel:0
-          destinationOrigin:MTLOriginMake(0, 0, 0)];
-  }
-  [blit endEncoding];
-  CommitAndWait(upload, "source image upload");
 
   // Upload source depth maps to device.
   if (options_.geom_consistency) {
@@ -663,8 +680,10 @@ void PatchMatchMetal::Impl::Dispatch2D(id<MTLComputeCommandEncoder> encoder,
                                        const size_t height,
                                        const size_t depth) const {
   // One thread per element. The kernels check the bounds.
-  const MTLSize block_size =
-      MTLSizeMake(kThreadsPerBlock, depth > 1 ? 1 : 8, 1);
+  const NSUInteger max_height = std::max<NSUInteger>(
+      1, pipeline.maxTotalThreadsPerThreadgroup / kThreadsPerBlock);
+  const MTLSize block_size = MTLSizeMake(
+      kThreadsPerBlock, depth > 1 ? 1 : std::min<NSUInteger>(8, max_height), 1);
   const MTLSize grid_size =
       MTLSizeMake((width + block_size.width - 1) / block_size.width,
                   (height + block_size.height - 1) / block_size.height,
@@ -845,51 +864,54 @@ void PatchMatchMetal::Impl::Run() {
     iter_timer.Start();
 
     for (int sweep = 0; sweep < 4; ++sweep) {
-      Timer sweep_timer;
-      sweep_timer.Start();
+      @autoreleasepool {
+        Timer sweep_timer;
+        sweep_timer.Start();
 
-      // Expenentially reduce amount of perturbation during the optimization.
-      const float perturbation = 1.0f / std::pow(2.0f, iter + sweep / 4.0f);
+        // Expenentially reduce amount of perturbation during the optimization.
+        const float perturbation = 1.0f / std::pow(2.0f, iter + sweep / 4.0f);
 
-      // Linearly increase the influence of previous selection probabilities.
-      const float prev_sel_prob_weight =
-          static_cast<float>(iter * 4 + sweep) / total_num_steps;
+        // Linearly increase the influence of previous selection probabilities.
+        const float prev_sel_prob_weight =
+            static_cast<float>(iter * 4 + sweep) / total_num_steps;
 
-      const bool last_sweep = iter == options_.num_iterations - 1 && sweep == 3;
+        const bool last_sweep =
+            iter == options_.num_iterations - 1 && sweep == 3;
 
-      // One command buffer per sweep, to keep the GPU time of a single command
-      // buffer short for large images.
-      id<MTLCommandBuffer> command_buffer = [queue_ commandBuffer];
-      id<MTLComputeCommandEncoder> encoder =
-          [command_buffer computeCommandEncoder];
+        // One command buffer per sweep, to keep the GPU time of a single
+        // command buffer short for large images.
+        id<MTLCommandBuffer> command_buffer = [queue_ commandBuffer];
+        id<MTLComputeCommandEncoder> encoder =
+            [command_buffer computeCommandEncoder];
 
-      [encoder setBuffer:global_workspace_ offset:0 atIndex:0];
-      [encoder setBuffer:cost_map_.Current() offset:0 atIndex:1];
-      [encoder setBuffer:depth_map_.Current() offset:0 atIndex:2];
-      [encoder setBuffer:normal_map_.Current() offset:0 atIndex:3];
-      [encoder setBuffer:consistency_mask_.Current() offset:0 atIndex:4];
-      [encoder setBuffer:sel_prob_map_ offset:0 atIndex:5];
-      [encoder setBuffer:prev_sel_prob_map_ offset:0 atIndex:6];
-      [encoder setBuffer:ref_image_.Current() offset:0 atIndex:7];
-      [encoder setBuffer:ref_sum_image_.Current() offset:0 atIndex:8];
-      [encoder setBuffer:ref_squared_sum_image_.Current() offset:0 atIndex:9];
-      [encoder setTexture:src_images_texture_ atIndex:0];
-      [encoder setBuffer:src_depth_maps_ offset:0 atIndex:10];
-      [encoder setBuffer:poses_[rotation_in_half_pi_] offset:0 atIndex:11];
-      SetParams(encoder,
-                12,
-                perturbation,
-                prev_sel_prob_weight,
-                1000 + iter * 4 + sweep);
-      DispatchColumns(encoder,
-                      last_sweep ? last_sweep_pipeline : sweep_pipeline);
+        [encoder setBuffer:global_workspace_ offset:0 atIndex:0];
+        [encoder setBuffer:cost_map_.Current() offset:0 atIndex:1];
+        [encoder setBuffer:depth_map_.Current() offset:0 atIndex:2];
+        [encoder setBuffer:normal_map_.Current() offset:0 atIndex:3];
+        [encoder setBuffer:consistency_mask_.Current() offset:0 atIndex:4];
+        [encoder setBuffer:sel_prob_map_ offset:0 atIndex:5];
+        [encoder setBuffer:prev_sel_prob_map_ offset:0 atIndex:6];
+        [encoder setBuffer:ref_image_.Current() offset:0 atIndex:7];
+        [encoder setBuffer:ref_sum_image_.Current() offset:0 atIndex:8];
+        [encoder setBuffer:ref_squared_sum_image_.Current() offset:0 atIndex:9];
+        [encoder setTexture:src_images_texture_ atIndex:0];
+        [encoder setBuffer:src_depth_maps_ offset:0 atIndex:10];
+        [encoder setBuffer:poses_[rotation_in_half_pi_] offset:0 atIndex:11];
+        SetParams(encoder,
+                  12,
+                  perturbation,
+                  prev_sel_prob_weight,
+                  1000 + iter * 4 + sweep);
+        DispatchColumns(encoder,
+                        last_sweep ? last_sweep_pipeline : sweep_pipeline);
 
-      EncodeRotate(encoder, last_sweep && options_.filter);
-      [encoder endEncoding];
-      CommitAndWait(command_buffer, StringPrintf("sweep %d", sweep + 1));
+        EncodeRotate(encoder, last_sweep && options_.filter);
+        [encoder endEncoding];
+        CommitAndWait(command_buffer, StringPrintf("sweep %d", sweep + 1));
 
-      LOG(INFO) << StringPrintf(
-          " Sweep %d: %.4fs", sweep + 1, sweep_timer.ElapsedSeconds());
+        LOG(INFO) << StringPrintf(
+            " Sweep %d: %.4fs", sweep + 1, sweep_timer.ElapsedSeconds());
+      }
     }
 
     LOG(INFO) << StringPrintf(

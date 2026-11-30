@@ -8,15 +8,13 @@
 #include "colmap/util/file.h"
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/threading.h"
 #include "colmap/util/timer.h"
 
 #include <fstream>
 #include <vector>
 
 #include <faiss/IndexFlat.h>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace colmap {
 namespace {
@@ -657,15 +655,13 @@ SpatialPairGenerator::SpatialPairGenerator(
   index_matrix_.resize(num_positions, knn_);
   distance_squared_matrix_.resize(num_positions, knn_);
 
-#ifdef _OPENMP
-  omp_set_num_threads(GetEffectiveNumThreads(options_.num_threads));
-#endif
-
-  search_index.search(position_matrix.rows(),
-                      position_matrix.data(),
-                      knn_,
-                      distance_squared_matrix_.data(),
-                      index_matrix_.data());
+  RunWithOpenMPThreads(options_.num_threads, [&] {
+    search_index.search(position_matrix.rows(),
+                        position_matrix.data(),
+                        knn_,
+                        distance_squared_matrix_.data(),
+                        index_matrix_.data());
+  });
 
   LOG(INFO) << StringPrintf(" in %.3fs", timer.ElapsedSeconds());
 }

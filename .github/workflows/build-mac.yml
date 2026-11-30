@@ -5,7 +5,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 on:
   workflow_dispatch:
@@ -16,10 +16,15 @@ on:
   pull_request:
     types: [ opened, synchronize, reopened ]
   release:
-    types: [ published, edited ]
+    types: [ published ]
 
 jobs:
   format:
+    if: >-
+      github.event_name != 'release' ||
+      !(startsWith(github.ref_name, 'deps-') ||
+        startsWith(github.ref_name, 'models-') ||
+        startsWith(github.ref_name, 'datasets-'))
     name: Code format
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -36,9 +41,9 @@ jobs:
           git diff --exit-code || (echo "Code formatting failed" && exit 1)
 
   build:
-    name: macos-15 arm64 Release
+    name: macos-26 arm64 Release
     needs: format
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     # Run every configuration on one host to reduce arm64 runner requests.
 
@@ -59,20 +64,24 @@ jobs:
         uses: actions/cache@v6
         id: cache-compiler
         with:
-          key: v${{ env.COMPILER_CACHE_VERSION }}-macos-15-arm64-Release-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: v${{ env.COMPILER_CACHE_VERSION }}-macos-15-arm64-Release
+          key: v${{ env.COMPILER_CACHE_VERSION }}-macos-26-arm64-Release-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: v${{ env.COMPILER_CACHE_VERSION }}-macos-26-arm64-Release
           path: ${{ env.COMPILER_CACHE_DIR }}
 
       - name: Restore FetchContent cache
         uses: actions/cache@v6
         id: cache-fetchcontent
         with:
-          key: fetchcontent-v${{ env.FETCHCONTENT_CACHE_VERSION }}-macos-15-arm64-${{ hashFiles('cmake/FindDependencies.cmake', 'src/thirdparty/CMakeLists.txt') }}
-          restore-keys: fetchcontent-v${{ env.FETCHCONTENT_CACHE_VERSION }}-macos-15-arm64-
+          key: fetchcontent-v${{ env.FETCHCONTENT_CACHE_VERSION }}-macos-26-arm64-${{ hashFiles('cmake/FindDependencies.cmake', 'src/thirdparty/CMakeLists.txt') }}
+          restore-keys: fetchcontent-v${{ env.FETCHCONTENT_CACHE_VERSION }}-macos-26-arm64-
           path: ${{ env.FETCHCONTENT_CACHE_DIR }}
 
       - name: Setup Mac
         run: |
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+          fi
+          xcrun --sdk macosx metal --version
           brew install \
             cmake \
             ninja \

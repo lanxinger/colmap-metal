@@ -16,14 +16,19 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
   build:
+    if: >-
+      github.event_name != 'release' ||
+      !(startsWith(github.ref_name, 'deps-') ||
+        startsWith(github.ref_name, 'models-') ||
+        startsWith(github.ref_name, 'datasets-'))
     name: Apple arm64 package / Xcode 26.3
-    # macos-15 is the standard arm64 runner. Its installed Xcode versions are
-    # documented at actions/runner-images/images/macos/macos-15-arm64-Readme.md.
-    runs-on: macos-15
+    # macos-26 is the standard arm64 runner. Its installed Xcode versions are
+    # documented at actions/runner-images/images/macos/macos-26-arm64-Readme.md.
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer

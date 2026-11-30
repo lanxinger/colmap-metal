@@ -183,7 +183,7 @@ bash scripts/build-ios.sh all
 COLMAP_SPARSE_LOCAL_BUILD=1 swift test --jobs 2
 ```
 
-Add this repository as a Swift package using the `0.1.0` release. SwiftPM
+Add this repository as a Swift package using the `0.2.0` release. SwiftPM
 downloads the versioned XCFramework release asset and verifies its checksum;
 the package includes the platform-specific Metal resources. For native development,
 the build script generates `Artifacts/ColmapSparse.xcframework` and refreshes the

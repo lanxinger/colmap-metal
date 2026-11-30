@@ -7,8 +7,8 @@ let nativeTarget: Target = ProcessInfo.processInfo.environment["COLMAP_SPARSE_LO
   ? .binaryTarget(name: "ColmapSparseNative", path: "Artifacts/ColmapSparse.xcframework")
   : .binaryTarget(
       name: "ColmapSparseNative",
-      url: "https://github.com/lanxinger/colmap-metal/releases/download/0.1.0/ColmapSparseNative-0.1.0.xcframework.zip",
-      checksum: "f92d6bba61269759da67f9f897803ab061905d74a104cd98fc575d719014ba9b"
+      url: "https://github.com/lanxinger/colmap-metal/releases/download/0.2.0/ColmapSparseNative-0.2.0.xcframework.zip",
+      checksum: "8c1098a36c9a79362e0cb1afb316ad571239b5d1e0c9f9d8e551ffb4a6ef1513"
     )
 
 let package = Package(

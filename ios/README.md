@@ -371,5 +371,5 @@ single app run is not a matched quality comparison or a general latency guarante
 
 Original guided ObjectCapture HEIC metadata and lens correction still require a
 fresh capture check. Plinth's checked-in `Package.resolved` now pins this
-repository's published `0.1.0` release as a remote Swift package, so a standalone
+repository's published `0.2.0` release as a remote Swift package, so a standalone
 Plinth clone no longer needs a local sibling snapshot or generated artifacts.

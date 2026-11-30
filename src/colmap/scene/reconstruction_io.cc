@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/reconstruction_io.h"
 
@@ -108,11 +81,15 @@ bool ExportNVM(const Reconstruction& reconstruction,
       // since VisualSfM does not support with multiple observations.
       if (image_ids.count(track_el.image_id) == 0) {
         const class Image& image = reconstruction.Image(track_el.image_id);
+        const struct Camera& camera = reconstruction.Camera(image.CameraId());
         const Point2D& point2D = image.Point2D(track_el.point2D_idx);
         line << image_id_to_idx_[track_el.image_id] << " ";
         line << track_el.point2D_idx << " ";
-        line << point2D.xy(0) << " ";
-        line << point2D.xy(1) << " ";
+        // NVM measurements use the image center as their origin, even when
+        // the calibrated principal point is elsewhere. Both axes keep their
+        // COLMAP directions: right and down.
+        line << point2D.xy(0) - camera.width / 2.0 << " ";
+        line << point2D.xy(1) - camera.height / 2.0 << " ";
         image_ids.insert(track_el.image_id);
       }
     }
@@ -425,6 +402,7 @@ void ExportVRML(const Reconstruction& reconstruction,
   std::ofstream images_file(images_path, std::ios::trunc);
   THROW_CHECK_FILE_OPEN(images_file, images_path);
   SetFullPrecTextStream(images_file);
+  images_file << "#VRML V2.0 utf8\n";
 
   const double six = image_scale * 0.15;
   const double siy = image_scale * 0.1;

@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/scene_clustering.h"
 
@@ -217,16 +190,25 @@ void SceneClustering::PartitionFlatCluster(
     }
   }
 
+  // Remove empty clusters.
+  auto& child_clusters = root_cluster_->child_clusters;
+  child_clusters.erase(std::remove_if(child_clusters.begin(),
+                                      child_clusters.end(),
+                                      [](const Cluster& cluster) {
+                                        return cluster.image_ids.empty();
+                                      }),
+                       child_clusters.end());
+
   // Sort child clusters by descending size of images and secondarily by lowest
-  // image id.
-  std::sort(root_cluster_->child_clusters.begin(),
-            root_cluster_->child_clusters.end(),
+  // image id. Children inherit sorted image IDs from the root, so front() is
+  // the minimum.
+  std::sort(child_clusters.begin(),
+            child_clusters.end(),
             [](const Cluster& first, const Cluster& second) {
-              return first.image_ids.size() >= second.image_ids.size() &&
-                     *std::min_element(first.image_ids.begin(),
-                                       first.image_ids.end()) <
-                         *std::min_element(second.image_ids.begin(),
-                                           second.image_ids.end());
+              if (first.image_ids.size() != second.image_ids.size()) {
+                return first.image_ids.size() > second.image_ids.size();
+              }
+              return first.image_ids.front() < second.image_ids.front();
             });
 
   // For each image find all related images with their weights
@@ -250,11 +232,9 @@ void SceneClustering::PartitionFlatCluster(
   // the max image overal allowance
   // We do the process sequentially for each image to ensure that at
   // least we get the best matches firat
-  for (int i = 0; i < options_.branching; ++i) {
-    auto& orig_image_ids = root_cluster_->child_clusters[i].image_ids;
-    std::set<int> cluster_images(
-        root_cluster_->child_clusters[i].image_ids.begin(),
-        root_cluster_->child_clusters[i].image_ids.end());
+  for (Cluster& child_cluster : child_clusters) {
+    auto& orig_image_ids = child_cluster.image_ids;
+    std::set<int> cluster_images(orig_image_ids.begin(), orig_image_ids.end());
     const size_t max_size = cluster_images.size() + options_.image_overlap;
     // check up to all the desired matches
     for (size_t j = 0; j < static_cast<size_t>(options_.num_image_matches) &&

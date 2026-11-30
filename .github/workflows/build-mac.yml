@@ -14,7 +14,7 @@ on:
       - main
       - release/*
   pull_request:
-    types: [ assigned, opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened ]
   release:
     types: [ published, edited ]
 
@@ -29,7 +29,7 @@ jobs:
       - name: Check code format
         run: |
           python3 -m venv .ci-format
-          .ci-format/bin/pip install ruff==0.17.3 clang-format==23.1.3
+          .ci-format/bin/pip install ruff==0.16.10 clang-format==23.1.3
           PATH="$PWD/.ci-format/bin:$PATH" ./scripts/format/c++.sh --all
           PATH="$PWD/.ci-format/bin:$PATH" ./scripts/format/python.sh --all
           git diff --name-only
@@ -89,20 +89,15 @@ jobs:
             libomp
           brew link --force libomp
 
-      - name: Build and test STD / MVS=OFF
+      - name: Build and test MVS=OFF
         env:
           FETCHCONTENT_FULLY_DISCONNECTED: ${{ steps.cache-fetchcontent.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
-        run: bash scripts/ci-macos.sh STD OFF
+        run: bash scripts/ci-macos.sh OFF
 
-      - name: Build and test BOOST / MVS=OFF
+      - name: Build and test MVS=ON
         env:
           FETCHCONTENT_FULLY_DISCONNECTED: ${{ steps.cache-fetchcontent.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
-        run: bash scripts/ci-macos.sh BOOST OFF
-
-      - name: Build and test STD / MVS=ON
-        env:
-          FETCHCONTENT_FULLY_DISCONNECTED: ${{ steps.cache-fetchcontent.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
-        run: bash scripts/ci-macos.sh STD ON
+        run: bash scripts/ci-macos.sh ON
 
       - name: Cleanup compiler cache
         run: |

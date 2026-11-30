@@ -1,36 +1,11 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/database_cache.h"
 
 #include "colmap/geometry/rigid3_matchers.h"
+#include "colmap/math/random_eigen.h"
 #include "colmap/scene/database_sqlite.h"
+#include "colmap/scene/reconstruction.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -72,11 +47,11 @@ std::shared_ptr<Database> CreateTestDatabase() {
 
   PosePrior pose_prior1;
   pose_prior1.corr_data_id = image1.DataId();
-  pose_prior1.position = Eigen::Vector3d::Random();
+  pose_prior1.position = RandomEigenVectord<3>();
   pose_prior1.pose_prior_id = database->WritePosePrior(pose_prior1);
   PosePrior pose_prior2;
   pose_prior1.corr_data_id = image2.DataId();
-  pose_prior2.position = Eigen::Vector3d::Random();
+  pose_prior2.position = RandomEigenVectord<3>();
   pose_prior2.pose_prior_id = database->WritePosePrior(pose_prior2);
 
   Frame frame1;
@@ -99,11 +74,11 @@ std::shared_ptr<Database> CreateTestDatabase() {
   two_view_geometry.inlier_matches = {{0, 1}};
   two_view_geometry.config =
       TwoViewGeometry::ConfigurationType::PLANAR_OR_PANORAMIC;
-  two_view_geometry.F = Eigen::Matrix3d::Random();
-  two_view_geometry.E = Eigen::Matrix3d::Random();
-  two_view_geometry.H = Eigen::Matrix3d::Random();
+  two_view_geometry.F = RandomEigenMatrixd<3, 3>();
+  two_view_geometry.E = RandomEigenMatrixd<3, 3>();
+  two_view_geometry.H = RandomEigenMatrixd<3, 3>();
   two_view_geometry.cam2_from_cam1 =
-      Rigid3d(Eigen::Quaterniond::UnitRandom(), Eigen::Vector3d::Random());
+      Rigid3d(RandomEigenQuaterniond(), RandomEigenVectord<3>());
   database->WriteTwoViewGeometry(
       image1.ImageId(), image2.ImageId(), two_view_geometry);
   database->WriteTwoViewGeometry(
@@ -181,6 +156,24 @@ TEST(DatabaseCache, ConstructFromDatabase) {
             1);
 }
 
+TEST(DatabaseCache, ReloadReplacesCachedData) {
+  auto database = CreateTestDatabase();
+  DatabaseCache cache;
+  cache.Load(*database, {});
+  ASSERT_EQ(cache.NumImages(), 4);
+  Camera camera = database->ReadCamera(1);
+  camera.SetFocalLength(3.5);
+  database->UpdateCamera(camera);
+  DatabaseCache::Options options;
+  options.image_names = {"image1"};
+  cache.Load(*database, options);
+  EXPECT_EQ(cache.Camera(1), camera);
+  EXPECT_EQ(cache.NumFrames(), 1);
+  EXPECT_EQ(cache.NumImages(), 2);
+  Reconstruction reconstruction;
+  EXPECT_NO_THROW(reconstruction.Load(cache));
+}
+
 TEST(DatabaseCache, ConstructFromDatabaseWithCustomImages) {
   auto database = CreateTestDatabase();
 
@@ -234,11 +227,11 @@ std::shared_ptr<Database> CreateLegacyTestDatabase() {
   two_view_geometry.inlier_matches = {{0, 1}};
   two_view_geometry.config =
       TwoViewGeometry::ConfigurationType::PLANAR_OR_PANORAMIC;
-  two_view_geometry.F = Eigen::Matrix3d::Random();
-  two_view_geometry.E = Eigen::Matrix3d::Random();
-  two_view_geometry.H = Eigen::Matrix3d::Random();
+  two_view_geometry.F = RandomEigenMatrixd<3, 3>();
+  two_view_geometry.E = RandomEigenMatrixd<3, 3>();
+  two_view_geometry.H = RandomEigenMatrixd<3, 3>();
   two_view_geometry.cam2_from_cam1 =
-      Rigid3d(Eigen::Quaterniond::UnitRandom(), Eigen::Vector3d::Random());
+      Rigid3d(RandomEigenQuaterniond(), RandomEigenVectord<3>());
   database->WriteTwoViewGeometry(image_id1, image_id2, two_view_geometry);
   database->WriteTwoViewGeometry(image_id1, image_id3, two_view_geometry);
 
@@ -326,7 +319,7 @@ TEST(DatabaseCache, ConstructFromCustom) {
 
   constexpr pose_prior_t kPosePriorId = 45;
   PosePrior pose_prior;
-  pose_prior.position = Eigen::Vector3d::Random();
+  pose_prior.position = RandomEigenVectord<3>();
   pose_prior.pose_prior_id = kPosePriorId;
   cache.AddPosePrior(pose_prior);
 
@@ -356,8 +349,7 @@ TEST(DatabaseCache, NonConstCorrespondenceGraph) {
 
   TwoViewGeometry geom = mutable_graph->ExtractTwoViewGeometry(
       image_id1, image_id2, /*extract_inlier_matches=*/false);
-  const Rigid3d new_pose(Eigen::Quaterniond::UnitRandom(),
-                         Eigen::Vector3d::Random());
+  const Rigid3d new_pose(RandomEigenQuaterniond(), RandomEigenVectord<3>());
   geom.cam2_from_cam1 = new_pose;
   mutable_graph->UpdateTwoViewGeometry(image_id1, image_id2, geom);
 
@@ -482,6 +474,62 @@ TEST(DatabaseCache, CreateFromCacheSkipsUndefinedGeometries) {
             0);
   EXPECT_EQ(correspondence_graph->NumMatchesBetweenImages(image_id3, image_id4),
             0);
+}
+
+TEST(DatabaseCache, CreateFromCacheWithRigImageNames) {
+  auto database = CreateTestDatabase();
+  const auto source = DatabaseCache::Create(*database, {});
+  // Selecting an image must include its frame siblings before matching.
+  for (const FlatHashSet<std::string>& image_names :
+       std::vector<FlatHashSet<std::string>>{{"image1"},
+                                             {"image1", "image4"}}) {
+    DatabaseCache::Options options;
+    options.image_names = image_names;
+    const auto expected = DatabaseCache::Create(*database, options);
+    const auto filtered = DatabaseCache::CreateFromCache(*source, options);
+    EXPECT_EQ(filtered->NumFrames(), expected->NumFrames());
+    EXPECT_EQ(filtered->Images(), expected->Images());
+    EXPECT_EQ(filtered->CorrespondenceGraph()->NumMatchesBetweenAllImages(),
+              expected->CorrespondenceGraph()->NumMatchesBetweenAllImages());
+  }
+}
+
+TEST(DatabaseCache, ConvertMixedGravityAndGPSPosePriorsToENU) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  const Camera camera = Camera::CreateFromModelId(
+      kInvalidCameraId, SimplePinholeCameraModel::model_id, 1, 1, 1);
+  const camera_t camera_id = database->WriteCamera(camera);
+
+  Image image1;
+  image1.SetName("image1");
+  image1.SetCameraId(camera_id);
+  const image_t image_id1 = database->WriteImage(image1);
+  Image image2;
+  image2.SetName("image2");
+  image2.SetCameraId(camera_id);
+  const image_t image_id2 = database->WriteImage(image2);
+
+  PosePrior gravity_prior;
+  gravity_prior.corr_data_id = data_t(camera.SensorId(), image_id1);
+  gravity_prior.gravity = Eigen::Vector3d(0, 1, 0);
+  database->WritePosePrior(gravity_prior);
+
+  PosePrior gps_prior;
+  gps_prior.corr_data_id = data_t(camera.SensorId(), image_id2);
+  gps_prior.position = Eigen::Vector3d(47.3769, 8.5417, 408.0);
+  gps_prior.coordinate_system = PosePrior::CoordinateSystem::WGS84;
+  database->WritePosePrior(gps_prior);
+
+  DatabaseCache::Options options;
+  options.load_all_images = true;
+  options.convert_pose_priors_to_enu = true;
+  const auto cache = DatabaseCache::Create(*database, options);
+  ASSERT_EQ(cache->PosePriors().size(), 2);
+  EXPECT_FALSE(cache->PosePriors()[0].HasPosition());
+  EXPECT_EQ(cache->PosePriors()[0].gravity, gravity_prior.gravity);
+  EXPECT_EQ(cache->PosePriors()[1].coordinate_system,
+            PosePrior::CoordinateSystem::CARTESIAN);
+  EXPECT_EQ(cache->PosePriors()[1].position, Eigen::Vector3d::Zero());
 }
 
 }  // namespace

@@ -3,8 +3,10 @@
 using namespace metal;
 
 struct WarpImageParameters {
-  uint width;
-  uint height;
+  uint source_width;
+  uint source_height;
+  uint target_width;
+  uint target_height;
   uint channels;
   uint pixel_count;
 };
@@ -29,23 +31,15 @@ struct ResizeImageParameters {
   uint pixel_count;
 };
 
-struct LanczosWeightParameters {
+struct ResizeWeightParameters {
   uint source_length;
   uint target_length;
   uint radius;
   uint weight_count;
 };
 
-static float sinc(const float x) {
-  if (abs(x) < 1e-5f) {
-    return 1.0f;
-  }
-  const float angle = M_PI_F * x;
-  return sin(angle) / angle;
-}
-
-static float lanczos3(const float x) {
-  return abs(x) < 3.0f ? sinc(x) * sinc(x / 3.0f) : 0.0f;
+static float triangle(const float x) {
+  return max(0.0f, 1.0f - abs(x));
 }
 
 static void writeWarpedPixel(device const uchar* source,
@@ -65,7 +59,8 @@ static void writeWarpedPixel(device const uchar* source,
   const int y0 = int(floor(source_point.y));
   const int x1 = x0 + 1;
   const int y1 = y0 + 1;
-  if (x0 < 0 || y0 < 0 || x1 >= int(params.width) || y1 >= int(params.height)) {
+  if (x0 < 0 || y0 < 0 || x1 >= int(params.source_width) ||
+      y1 >= int(params.source_height)) {
     for (uint channel = 0; channel < params.channels; ++channel) {
       target[target_offset + channel] = 0;
     }
@@ -74,9 +69,11 @@ static void writeWarpedPixel(device const uchar* source,
 
   const float dx = source_point.x - float(x0);
   const float dy = source_point.y - float(y0);
-  const uint offset00 = (uint(y0) * params.width + uint(x0)) * params.channels;
+  const uint offset00 =
+      (uint(y0) * params.source_width + uint(x0)) * params.channels;
   const uint offset01 = offset00 + params.channels;
-  const uint offset10 = (uint(y1) * params.width + uint(x0)) * params.channels;
+  const uint offset10 =
+      (uint(y1) * params.source_width + uint(x0)) * params.channels;
   const uint offset11 = offset10 + params.channels;
 
   for (uint channel = 0; channel < params.channels; ++channel) {
@@ -117,8 +114,8 @@ kernel void warpImageSimpleRadialToPinhole(
     return;
   }
 
-  const uint target_x = pixel_index % params.width;
-  const uint target_y = pixel_index / params.width;
+  const uint target_x = pixel_index % params.target_width;
+  const uint target_y = pixel_index / params.target_width;
   const float2 normalized =
       float2((float(target_x) + 0.5f - camera.target_principal_point_x) /
                  camera.target_focal_length_x,
@@ -133,10 +130,10 @@ kernel void warpImageSimpleRadialToPinhole(
   writeWarpedPixel(source, target, source_point, params, pixel_index);
 }
 
-kernel void buildLanczosWeights(device float* weights [[buffer(0)]],
-                                constant LanczosWeightParameters& params
-                                [[buffer(1)]],
-                                uint weight_index [[thread_position_in_grid]]) {
+kernel void buildTriangleWeights(device float* weights [[buffer(0)]],
+                                 constant ResizeWeightParameters& params
+                                 [[buffer(1)]],
+                                 uint weight_index [[thread_position_in_grid]]) {
   if (weight_index >= params.weight_count) {
     return;
   }
@@ -148,16 +145,16 @@ kernel void buildLanczosWeights(device float* weights [[buffer(0)]],
   const float source_position = (float(target_index) + 0.5f) * scale;
   const float source_fraction = source_position - floor(source_position);
   weights[weight_index] =
-      lanczos3((float(tap) - (source_fraction - 0.5f)) / scale);
+      triangle((float(tap) - (source_fraction - 0.5f)) / scale);
 }
 
-kernel void resizeLanczosHorizontal(device const uchar* source [[buffer(0)]],
-                                    device float* intermediate [[buffer(1)]],
-                                    device const float* weights [[buffer(2)]],
-                                    constant ResizeImageParameters& params
-                                    [[buffer(3)]],
-                                    uint pixel_index
-                                    [[thread_position_in_grid]]) {
+kernel void resizeTriangleHorizontal(device const uchar* source [[buffer(0)]],
+                                     device float* intermediate [[buffer(1)]],
+                                     device const float* weights [[buffer(2)]],
+                                     constant ResizeImageParameters& params
+                                     [[buffer(3)]],
+                                     uint pixel_index
+                                     [[thread_position_in_grid]]) {
   if (pixel_index >= params.pixel_count) {
     return;
   }
@@ -167,7 +164,7 @@ kernel void resizeLanczosHorizontal(device const uchar* source [[buffer(0)]],
   const float scale = float(params.source_width) / float(params.target_width);
   const float source_position = (float(target_x) + 0.5f) * scale;
   const int center_source_x = int(floor(source_position));
-  const int radius = int(ceil(3.0f * scale));
+  const int radius = int(ceil(scale));
   const uint tap_count = uint(2 * radius + 1);
   const uint weight_offset = target_x * tap_count;
 
@@ -190,14 +187,14 @@ kernel void resizeLanczosHorizontal(device const uchar* source [[buffer(0)]],
   }
 }
 
-kernel void resizeLanczosVertical(device const float* intermediate
-                                  [[buffer(0)]],
-                                  device uchar* target [[buffer(1)]],
-                                  device const float* weights [[buffer(2)]],
-                                  constant ResizeImageParameters& params
-                                  [[buffer(3)]],
-                                  uint pixel_index
-                                  [[thread_position_in_grid]]) {
+kernel void resizeTriangleVertical(device const float* intermediate
+                                   [[buffer(0)]],
+                                   device uchar* target [[buffer(1)]],
+                                   device const float* weights [[buffer(2)]],
+                                   constant ResizeImageParameters& params
+                                   [[buffer(3)]],
+                                   uint pixel_index
+                                   [[thread_position_in_grid]]) {
   if (pixel_index >= params.pixel_count) {
     return;
   }
@@ -207,7 +204,7 @@ kernel void resizeLanczosVertical(device const float* intermediate
   const float scale = float(params.source_height) / float(params.target_height);
   const float source_position = (float(target_y) + 0.5f) * scale;
   const int center_source_y = int(floor(source_position));
-  const int radius = int(ceil(3.0f * scale));
+  const int radius = int(ceil(scale));
   const uint tap_count = uint(2 * radius + 1);
   const uint weight_offset = target_y * tap_count;
 

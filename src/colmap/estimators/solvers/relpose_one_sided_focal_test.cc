@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/estimators/solvers/relpose_one_sided_focal.h"
 
@@ -39,7 +12,6 @@
 #include "colmap/util/eigen_alignment.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <optional>
 
@@ -180,7 +152,6 @@ bool HasValidModel(const std::vector<Eigen::Vector2d>& points1,
 // The minimal 6-point solver recovers the pose and the unknown focal on clean
 // samples.
 TEST(RelativePoseOneSidedFocalEstimator, Nominal) {
-  SetPRNGSeed(0);
   const Camera camera2 = TestCamera2();
   for (size_t k = 0; k < 100; ++k) {
     const Rigid3d cam2_from_cam1 = TestCam2FromCam1();
@@ -209,7 +180,6 @@ TEST(RelativePoseOneSidedFocalEstimator, Nominal) {
 // error, in first-view pixels, and max on degenerate inputs (non-positive focal
 // or a zero ray). The exact formula is pinned by the cost-function tests.
 TEST(RelativePoseOneSidedFocalEstimator, Residuals) {
-  SetPRNGSeed(0);
   const Camera camera2 = TestCamera2();
   const Rigid3d cam2_from_cam1 = TestCam2FromCam1();
   std::vector<Eigen::Vector2d> points1;
@@ -280,7 +250,6 @@ TEST(RelativePoseOneSidedFocalEstimator, Residuals) {
 
 // Refinement pulls a perturbed pose + focal back to the ground truth.
 TEST(RelativePoseOneSidedFocalEstimator, RefineFromInitialModel) {
-  SetPRNGSeed(0);
   const Camera camera2 = TestCamera2();
   for (size_t k = 0; k < 50; ++k) {
     const Rigid3d cam2_from_cam1 = TestCam2FromCam1();
@@ -321,36 +290,6 @@ TEST(RelativePoseOneSidedFocalEstimator, RefineFromInitialModel) {
   }
 }
 
-TEST(RelativePoseOneSidedFocalEstimator, RefineRejectsNonFiniteFocal) {
-  SetPRNGSeed(0);
-  const Camera camera2 = TestCamera2();
-  const Rigid3d cam2_from_cam1 = TestCam2FromCam1();
-  std::vector<Eigen::Vector2d> points1;
-  std::vector<CamRayWithJac> cam_rays2_with_jac;
-  RandomOneSidedFocalCorrespondences(cam2_from_cam1,
-                                     camera2,
-                                     kFocal1,
-                                     30,
-                                     /*reject_degenerate=*/false,
-                                     points1,
-                                     cam_rays2_with_jac);
-  const Eigen::Matrix3d E = EssentialMatrixFromPose(cam2_from_cam1);
-  for (const double focal : {std::numeric_limits<double>::infinity(),
-                             std::numeric_limits<double>::quiet_NaN()}) {
-    M_t model;
-    model.E = E;
-    model.focal = focal;
-    EXPECT_FALSE(RelativePoseOneSidedFocalEstimator::Refine(
-        points1, cam_rays2_with_jac, &model));
-    EXPECT_EQ(model.E, E);
-    if (std::isnan(focal)) {
-      EXPECT_TRUE(std::isnan(model.focal));
-    } else {
-      EXPECT_EQ(model.focal, focal);
-    }
-  }
-}
-
 // The calibrated view enters as bearing rays, which span the full sphere rather
 // than a pinhole image plane: rays with z <= 0, which only a camera seeing
 // beyond 180 degrees observes and which no pinhole image plane can represent,
@@ -358,7 +297,6 @@ TEST(RelativePoseOneSidedFocalEstimator, RefineRejectsNonFiniteFocal) {
 // both those rays and the Jacobians that put its share of the residual in its
 // own pixels.
 TEST(RelativePoseOneSidedFocalEstimator, FullSphereCalibratedRays) {
-  SetPRNGSeed(0);
   const Camera camera2 = TestCamera2(EquirectangularCameraModel::model_id);
   // Without the cheirality filter the configurations are harsher than any
   // pinhole pair, and the minimal solve occasionally loses the true root. Never

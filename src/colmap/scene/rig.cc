@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/rig.h"
 
@@ -261,7 +234,7 @@ void UpdateRigsAndFramesFromDatabase(const Database& database,
 void CopyCameraIntrinsics(const Camera& src, Camera& dst) {
   dst.model_id = src.model_id;
   dst.params = src.params;
-  dst.has_prior_focal_length = src.has_prior_focal_length;
+  dst.source = src.source;
 }
 
 }  // namespace
@@ -329,7 +302,7 @@ std::vector<RigConfig> ReadRigConfig(
         config_camera.camera = std::make_optional<Camera>();
         config_camera.camera->model_id = CameraModelNameToId(
             camera.second.get<std::string>("camera_model_name"));
-        config_camera.camera->has_prior_focal_length = true;
+        config_camera.camera->source = CameraSource::USER;
         for (const auto& node : camera_params_node.get()) {
           config_camera.camera->params.push_back(
               StringToDouble(node.second.get_value<std::string>()));
@@ -392,16 +365,24 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
       }
     }
 
-    std::set<camera_t> unique_camera_ids;
+    // Sensors are identified by their camera, so images of different sensors
+    // must not share a camera. Otherwise, their images would all be assigned
+    // to the same sensor in the frames below.
+    std::map<camera_t, size_t> camera_id_to_idx;
     for (size_t camera_idx = 0; camera_idx < num_cameras; ++camera_idx) {
       const auto& config_camera = config.cameras[camera_idx];
-      std::optional<camera_t>& camera_id = camera_ids[camera_idx];
+      const std::optional<camera_t>& camera_id = camera_ids[camera_idx];
       THROW_CHECK(camera_id.has_value())
           << "At least one image must exist for each camera in the rig";
-      if (!unique_camera_ids.insert(*camera_id).second) {
-        // Clone the camera, if multiple cameras in the rig share a camera.
-        *camera_id = database.WriteCamera(database.ReadCamera(*camera_id));
-      }
+      const auto [it, inserted] =
+          camera_id_to_idx.emplace(*camera_id, camera_idx);
+      THROW_CHECK(inserted)
+          << "Images with prefixes " << config.cameras[it->second].image_prefix
+          << " and " << config_camera.image_prefix << " share camera "
+          << *camera_id
+          << ". Consider setting --ImageReader.single_camera_per_folder "
+             "during feature extraction or manually assign distinct "
+             "camera_id's.";
       if (config_camera.ref_sensor) {
         rig.AddRefSensor(sensor_t(SensorType::CAMERA, *camera_id));
       } else {

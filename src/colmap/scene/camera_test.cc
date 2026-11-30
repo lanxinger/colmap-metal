@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/camera.h"
 
@@ -46,7 +19,8 @@ TEST(Camera, Empty) {
   EXPECT_EQ(camera.ModelName(), "");
   EXPECT_EQ(camera.width, 0);
   EXPECT_EQ(camera.height, 0);
-  EXPECT_FALSE(camera.has_prior_focal_length);
+  EXPECT_FALSE(camera.HasPriorFocalLength());
+  EXPECT_EQ(camera.source, CameraSource::UNKNOWN);
   EXPECT_THROW(camera.FocalLengthIdxs(), std::domain_error);
   EXPECT_THROW(camera.PrincipalPointIdxs(), std::domain_error);
   EXPECT_THROW(camera.ExtraParamsIdxs(), std::domain_error);
@@ -67,6 +41,47 @@ TEST(Camera, Equals) {
   EXPECT_NE(camera, other);
   other.SetFocalLength(2.);
   EXPECT_EQ(camera, other);
+  camera.source = CameraSource::USER;
+  EXPECT_NE(camera, other);
+  other.source = CameraSource::USER;
+  EXPECT_EQ(camera, other);
+}
+
+TEST(Camera, HasPriorFocalLength) {
+  EXPECT_LT(CameraSourcePriority(CameraSource::BEST),
+            CameraSourcePriority(CameraSource::UNKNOWN));
+  EXPECT_LT(CameraSourcePriority(CameraSource::UNKNOWN),
+            CameraSourcePriority(CameraSource::GUESS));
+  EXPECT_LT(CameraSourcePriority(CameraSource::GUESS),
+            CameraSourcePriority(CameraSource::EXIF));
+  EXPECT_LT(CameraSourcePriority(CameraSource::EXIF),
+            CameraSourcePriority(CameraSource::SINGLE_VIEW));
+  EXPECT_LT(CameraSourcePriority(CameraSource::SINGLE_VIEW),
+            CameraSourcePriority(CameraSource::VIEW_GRAPH));
+  EXPECT_LT(CameraSourcePriority(CameraSource::VIEW_GRAPH),
+            CameraSourcePriority(CameraSource::USER));
+
+  Camera camera;
+  camera.source = CameraSource::UNKNOWN;
+  EXPECT_FALSE(camera.HasPriorFocalLength());
+  camera.source = CameraSource::GUESS;
+  EXPECT_FALSE(camera.HasPriorFocalLength());
+  camera.source = CameraSource::EXIF;
+  EXPECT_TRUE(camera.HasPriorFocalLength());
+  camera.source = CameraSource::SINGLE_VIEW;
+  EXPECT_TRUE(camera.HasPriorFocalLength());
+  camera.source = CameraSource::USER;
+  EXPECT_TRUE(camera.HasPriorFocalLength());
+  camera.source = CameraSource::VIEW_GRAPH;
+  EXPECT_TRUE(camera.HasPriorFocalLength());
+
+  const Camera camera_with_source = Camera::CreateFromModelId(
+      1, SimplePinholeCameraModel::model_id, 1.0, 1, 1, CameraSource::EXIF);
+  EXPECT_EQ(camera_with_source.source, CameraSource::EXIF);
+  EXPECT_THROW(
+      Camera::CreateFromModelId(
+          1, SimplePinholeCameraModel::model_id, 1.0, 1, 1, CameraSource::BEST),
+      std::invalid_argument);
 }
 
 TEST(Camera, Print) {
@@ -246,7 +261,7 @@ TEST(Camera, CreateFromModelId) {
   EXPECT_EQ(camera.ModelName(), "SIMPLE_PINHOLE");
   EXPECT_EQ(camera.width, 1);
   EXPECT_EQ(camera.height, 1);
-  EXPECT_FALSE(camera.has_prior_focal_length);
+  EXPECT_FALSE(camera.HasPriorFocalLength());
   EXPECT_EQ(camera.FocalLengthIdxs().size(), 1);
   EXPECT_EQ(camera.PrincipalPointIdxs().size(), 2);
   EXPECT_EQ(camera.ExtraParamsIdxs().size(), 0);
@@ -272,7 +287,7 @@ TEST(Camera, CreateFromModelName) {
   EXPECT_EQ(camera.ModelName(), "SIMPLE_PINHOLE");
   EXPECT_EQ(camera.width, 1);
   EXPECT_EQ(camera.height, 1);
-  EXPECT_FALSE(camera.has_prior_focal_length);
+  EXPECT_FALSE(camera.HasPriorFocalLength());
   EXPECT_EQ(camera.FocalLengthIdxs().size(), 1);
   EXPECT_EQ(camera.PrincipalPointIdxs().size(), 2);
   EXPECT_EQ(camera.ExtraParamsIdxs().size(), 0);
@@ -325,6 +340,15 @@ TEST(Camera, ImgFromCam) {
             Eigen::Vector2d(0.5, 0.5));
   EXPECT_EQ(camera.ImgFromCam(Eigen::Vector3d(-0.5, -0.5, 1)).value(),
             Eigen::Vector2d(0.0, 0.0));
+}
+
+TEST(Camera, ImgFromCamWithoutCheiralityCheck) {
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kSimplePinhole, 1.0, 1, 1);
+  const Eigen::Vector3d cam_point(-0.5, -0.5, -1);
+  EXPECT_FALSE(camera.ImgFromCam(cam_point).has_value());
+  EXPECT_EQ(camera.ImgFromCam(cam_point, /*check_cheirality=*/false).value(),
+            Eigen::Vector2d(1.0, 1.0));
 }
 
 TEST(Camera, CamRayFromImgWithJac) {

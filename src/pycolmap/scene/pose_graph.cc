@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/scene/pose_graph.h"
 
 #include "colmap/util/hash_containers.h"
@@ -6,6 +8,7 @@
 #include "pycolmap/pybind11_extension.h"
 #include "pycolmap/scene/types.h"
 
+#include <pybind11/eigen.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
@@ -22,13 +25,22 @@ void BindPoseGraph(py::module& m) {
           .def_readwrite("cam2_from_cam1",
                          &PoseGraph::Edge::cam2_from_cam1,
                          "Relative pose from image 1 to image 2.")
+          .def_readwrite("cam2_from_cam1_rotation_cov",
+                         &PoseGraph::Edge::cam2_from_cam1_rotation_cov,
+                         "Optional 3x3 marginal rotation covariance of "
+                         "cam2_from_cam1 in camera 1's local tangent frame.")
           .def_readwrite("num_matches",
                          &PoseGraph::Edge::num_matches,
                          "Number of two-view matches used to compute the "
                          "relative pose.")
-          .def_readwrite("valid",
-                         &PoseGraph::Edge::valid,
-                         "Whether this edge is valid for reconstruction.")
+          .def_readwrite("prior",
+                         &PoseGraph::Edge::prior,
+                         "Whether fixed rig calibration is available for "
+                         "initialization.")
+          .def_readwrite(
+              "valid",
+              &PoseGraph::Edge::valid,
+              "Whether this edge has a valid measured relative pose.")
           .def("invert",
                &PoseGraph::Edge::Invert,
                "Invert the geometry to match swapped image order.");
@@ -52,6 +64,12 @@ void BindPoseGraph(py::module& m) {
            &PoseGraph::Load,
            "corr_graph"_a,
            "Load edges from a correspondence graph.")
+      .def("add_rig_edges",
+           &PoseGraph::AddRigEdges,
+           "reconstruction"_a,
+           "active_image_ids"_a,
+           "refine_sensor_from_rig"_a = true,
+           "Add fixed rig connections for active images.")
       .def("add_edge",
            &PoseGraph::AddEdge,
            "image_id1"_a,
@@ -99,28 +117,14 @@ void BindPoseGraph(py::module& m) {
            "filter_unregistered"_a = true,
            "Return the largest connected component of frames. If "
            "filter_unregistered is True, only consider frames with poses.")
-      .def("compute_largest_connected_frame_component",
-           &PoseGraph::ComputeLargestConnectedFrameComponent,
-           "reconstruction"_a,
-           "filter_unregistered"_a = true,
-           "Compatibility alias for largest_connected_frame_component.")
       .def("invalidate_pairs_outside_active_image_ids",
            &PoseGraph::InvalidatePairsOutsideActiveImageIds,
            "active_image_ids"_a,
            "Mark image pairs as invalid if either image is not in the active "
            "set.")
-      .def(
-          "mark_connected_components",
-          [](const PoseGraph& self,
-             const Reconstruction& reconstruction,
-             int min_num_images) {
-            NodeHashMap<frame_t, int> cluster_ids;
-            const int num_components = self.MarkConnectedComponents(
-                reconstruction, cluster_ids, min_num_images);
-            return py::dict("num_components"_a = num_components,
-                            "cluster_ids"_a = cluster_ids);
-          },
-          "reconstruction"_a,
-          "min_num_images"_a = -1,
-          "Compatibility wrapper for marking connected frame components.");
+      .def("subgraph",
+           &PoseGraph::Subgraph,
+           "image_ids"_a,
+           "Return the subgraph of the edges between images in the given set, "
+           "with all their data and validity.");
 }

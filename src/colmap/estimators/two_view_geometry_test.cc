@@ -1,35 +1,7 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/estimators/two_view_geometry.h"
 
-#include "colmap/estimators/solvers/relpose_one_sided_focal.h"
 #include "colmap/estimators/solvers/relpose_shared_focal.h"
 #include "colmap/geometry/essential_matrix.h"
 #include "colmap/geometry/homography_matrix.h"
@@ -43,8 +15,6 @@
 #include "colmap/scene/reconstruction.h"
 #include "colmap/scene/synthetic.h"
 #include "colmap/util/eigen_alignment.h"
-
-#include <random>
 
 #include <Eigen/Core>
 #include <gtest/gtest.h>
@@ -237,7 +207,6 @@ TEST(EstimateTwoViewGeometryPose, Calibrated) {
 }
 
 TEST(EstimateTwoViewGeometryPose, FailureDueToInsufficientMatches) {
-  SetPRNGSeed(0);
   for (const auto config : {TwoViewGeometry::ConfigurationType::CALIBRATED,
                             TwoViewGeometry::ConfigurationType::UNCALIBRATED,
                             TwoViewGeometry::ConfigurationType::PLANAR,
@@ -405,44 +374,6 @@ TEST(TwoViewGeometryOptions, CheckMinInlierRatioBounds) {
   EXPECT_TRUE(options.Check());
 }
 
-TEST(EstimateTwoViewGeometry, RejectsLowRatioUncalibratedAndForcedHomography) {
-  Camera camera1 = Camera::CreateFromModelId(
-      1, SimplePinholeCameraModel::model_id, 1000, 1000, 1000);
-  Camera camera2 = camera1;
-  camera2.camera_id = 2;
-  std::mt19937 prng(42);
-  std::uniform_real_distribution<double> uniform(100, 900);
-  std::vector<Eigen::Vector2d> points1;
-  std::vector<Eigen::Vector2d> points2;
-  FeatureMatches matches;
-  for (point2D_t i = 0; i < 100; ++i) {
-    points1.emplace_back(uniform(prng), uniform(prng));
-    if (i < 40) {
-      points2.emplace_back(points1.back() + Eigen::Vector2d(20, 10));
-    } else {
-      points2.emplace_back(uniform(prng), uniform(prng));
-    }
-    matches.emplace_back(i, i);
-  }
-  for (bool force_h : {false, true}) {
-    SCOPED_TRACE(force_h);
-    TwoViewGeometryOptions options;
-    options.force_H_use = force_h;
-    options.detect_watermark = false;
-    options.ransac_options.random_seed = 42;
-    options.ransac_options.min_num_trials = 1000;
-    const auto accepted = EstimateTwoViewGeometry(
-        camera1, points1, camera2, points2, matches, options);
-    ASSERT_NE(accepted.config, TwoViewGeometry::DEGENERATE);
-    ASSERT_GE(accepted.inlier_matches.size(), 40);
-    ASSERT_LT(accepted.inlier_matches.size(), 50);
-    options.min_inlier_ratio = 0.5;
-    const auto rejected = EstimateTwoViewGeometry(
-        camera1, points1, camera2, points2, matches, options);
-    EXPECT_EQ(rejected.config, TwoViewGeometry::DEGENERATE);
-  }
-}
-
 TEST(EstimateTwoViewGeometry, Spherical) {
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
@@ -476,8 +407,6 @@ TEST(EstimateTwoViewGeometry, Spherical) {
   EXPECT_TRUE(geometry.E.has_value());
   EXPECT_FALSE(geometry.F.has_value());
   EXPECT_TRUE(geometry.H.has_value());
-  EXPECT_EQ(geometry.H_estimation_space,
-            TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY);
   EXPECT_GE(geometry.inlier_matches.size(), test_data.matches.size() / 2);
 
   // The recovered relative pose should match the ground truth: rotation
@@ -506,8 +435,6 @@ TEST(EstimateTwoViewGeometry, Spherical) {
   EXPECT_TRUE(calibrated_geometry.E.has_value());
   EXPECT_FALSE(calibrated_geometry.F.has_value());
   EXPECT_TRUE(calibrated_geometry.H.has_value());
-  EXPECT_EQ(calibrated_geometry.H_estimation_space,
-            TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY);
 }
 
 TEST(EstimateTwoViewGeometry, UncalibratedFisheyeIsDegenerate) {
@@ -523,7 +450,7 @@ TEST(EstimateTwoViewGeometry, UncalibratedFisheyeIsDegenerate) {
   const TwoViewGeometryTestData test_data =
       CreateTwoViewGeometryTestData(synthetic_dataset_options);
   ASSERT_TRUE(test_data.camera1.IsPerspectiveFisheye());
-  ASSERT_FALSE(test_data.camera1.has_prior_focal_length);
+  ASSERT_FALSE(test_data.camera1.HasPriorFocalLength());
 
   // Without a focal length prior the only remaining model is the fundamental
   // matrix, which assumes a pinhole projection that a fisheye camera does not
@@ -555,7 +482,7 @@ TEST(EstimateTwoViewGeometry, CalibratedFisheyeIsEstimated) {
   const TwoViewGeometryTestData test_data =
       CreateTwoViewGeometryTestData(synthetic_dataset_options);
   ASSERT_TRUE(test_data.camera1.IsPerspectiveFisheye());
-  ASSERT_TRUE(test_data.camera1.has_prior_focal_length);
+  ASSERT_TRUE(test_data.camera1.HasPriorFocalLength());
 
   // With a known focal length the calibrated path applies, which works on
   // bearing vectors and is therefore valid for fisheye cameras.
@@ -640,8 +567,6 @@ TEST(EstimateTwoViewGeometry, PanoramicWithSphericalCameraIsDetected) {
   EXPECT_TRUE(geometry.E.has_value());
   EXPECT_TRUE(geometry.H.has_value());
   EXPECT_FALSE(geometry.F.has_value());
-  EXPECT_EQ(geometry.H_estimation_space,
-            TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY);
   EXPECT_GE(geometry.inlier_matches.size(), test_data.matches.size() / 2);
 }
 
@@ -674,8 +599,6 @@ TEST(EstimateTwoViewGeometry, PanoramicWithDistortedCameraIsDetected) {
                               two_view_geometry_options);
   EXPECT_EQ(geometry.config, TwoViewGeometry::ConfigurationType::PANORAMIC);
   EXPECT_TRUE(geometry.H.has_value());
-  EXPECT_EQ(geometry.H_estimation_space,
-            TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY);
   EXPECT_GE(geometry.inlier_matches.size(), test_data.matches.size() / 2);
 }
 
@@ -710,50 +633,66 @@ TEST(EstimateTwoViewGeometry, PanoramicWithFisheyeCameraIsDetected) {
                               two_view_geometry_options);
   EXPECT_EQ(geometry.config, TwoViewGeometry::ConfigurationType::PANORAMIC);
   EXPECT_TRUE(geometry.H.has_value());
-  EXPECT_EQ(geometry.H_estimation_space,
-            TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY);
   EXPECT_GE(geometry.inlier_matches.size(), test_data.matches.size() / 2);
 }
 
-// A fisheye projection is still nonlinear when its polynomial coefficients are
-// zero, so its panoramic homography must also be estimated on camera rays.
-TEST(EstimateTwoViewGeometry,
-     PanoramicWithZeroDistortionFisheyeCameraIsDetected) {
+// A pure-rotation pair seen by a zero-distortion fisheye camera. The fisheye
+// projection is non-linear even with zero coefficients, so the homography must
+// be estimated on bearing rays; routing by IsUndistorted alone would send this
+// pair to the pixel estimator, where no homography fits. A dedicated wide
+// field-of-view scene is built here rather than using SynthesizeDataset, whose
+// points sit near the optical axis where fisheye and pinhole projections
+// nearly agree.
+TEST(EstimateTwoViewGeometry, PanoramicWithUndistortedFisheyeCameraIsDetected) {
   SetPRNGSeed(42);
-  SyntheticDatasetOptions synthetic_dataset_options;
-  synthetic_dataset_options.num_rigs = 1;
-  synthetic_dataset_options.num_cameras_per_rig = 2;
-  synthetic_dataset_options.num_frames_per_rig = 1;
-  synthetic_dataset_options.num_points3D = 500;
-  synthetic_dataset_options.camera_model_id =
-      OpenCVFisheyeCameraModel::model_id;
-  synthetic_dataset_options.camera_params = {1280, 1280, 512, 384, 0, 0, 0, 0};
-  synthetic_dataset_options.camera_has_prior_focal_length = true;
-  synthetic_dataset_options.sensor_from_rig_translation_stddev = 0;
-  const TwoViewGeometryTestData test_data =
-      CreateTwoViewGeometryTestData(synthetic_dataset_options);
-  ASSERT_TRUE(test_data.camera1.IsPerspectiveFisheye());
-  ASSERT_TRUE(test_data.camera1.IsUndistorted());
+  Camera camera = Camera::CreateFromModelId(
+      /*camera_id=*/1,
+      OpenCVFisheyeCameraModel::model_id,
+      /*focal_length=*/500.0,
+      /*width=*/2048,
+      /*height=*/2048);
+  camera.source = CameraSource::USER;
+  ASSERT_TRUE(camera.IsPerspectiveFisheye());
+  ASSERT_TRUE(camera.IsUndistorted());
+
+  const Rigid3d cam2_from_cam1(Eigen::Quaterniond(Eigen::AngleAxisd(
+                                   DegToRad(20.0), Eigen::Vector3d::UnitY())),
+                               Eigen::Vector3d::Zero());
+
+  std::vector<Eigen::Vector2d> points1;
+  std::vector<Eigen::Vector2d> points2;
+  FeatureMatches matches;
+  while (points1.size() < 200) {
+    // Bearing within ~60 degrees of the optical axis.
+    Eigen::Vector3d dir = RandomEigenVectord<3>();
+    dir.z() = std::abs(dir.z()) + 0.5;
+    const Eigen::Vector3d point_in_cam1 = 5.0 * dir.normalized();
+    const Eigen::Vector3d point_in_cam2 = cam2_from_cam1 * point_in_cam1;
+    if (point_in_cam2.z() < 0.5) {
+      continue;
+    }
+    const std::optional<Eigen::Vector2d> xy1 = camera.ImgFromCam(point_in_cam1);
+    const std::optional<Eigen::Vector2d> xy2 = camera.ImgFromCam(point_in_cam2);
+    if (!xy1.has_value() || !xy2.has_value()) {
+      continue;
+    }
+    const point2D_t idx = static_cast<point2D_t>(points1.size());
+    points1.push_back(*xy1);
+    points2.push_back(*xy2);
+    matches.emplace_back(idx, idx);
+  }
 
   TwoViewGeometryOptions two_view_geometry_options;
   two_view_geometry_options.ransac_options.random_seed = 42;
   two_view_geometry_options.compute_relative_pose = true;
-  const TwoViewGeometry geometry =
-      EstimateTwoViewGeometry(test_data.camera1,
-                              test_data.points1,
-                              test_data.camera2,
-                              test_data.points2,
-                              test_data.matches,
-                              two_view_geometry_options);
+  const TwoViewGeometry geometry = EstimateTwoViewGeometry(
+      camera, points1, camera, points2, matches, two_view_geometry_options);
   EXPECT_EQ(geometry.config, TwoViewGeometry::ConfigurationType::PANORAMIC);
   EXPECT_TRUE(geometry.H.has_value());
-  EXPECT_EQ(geometry.H_estimation_space,
-            TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY);
-  EXPECT_GE(geometry.inlier_matches.size(), test_data.matches.size() / 2);
+  EXPECT_GE(geometry.inlier_matches.size(), matches.size() / 2);
 }
 
 TEST(EstimateTwoViewGeometry, SharedFocal) {
-  SetPRNGSeed(0);
   // A single shared, uncalibrated, pinhole-projection camera observed from two
   // frames routes to the shared-focal solver, which jointly recovers the
   // relative pose and the unknown focal length. Both a single-focal model
@@ -770,8 +709,8 @@ TEST(EstimateTwoViewGeometry, SharedFocal) {
        {SimplePinholeCameraModel::model_id, PinholeCameraModel::model_id}) {
     Camera camera = Camera::CreateFromModelId(
         /*camera_id=*/1, model_id, kFocal, /*width=*/2048, /*height=*/2048);
-    camera.has_prior_focal_length = false;
-    ASSERT_FALSE(camera.has_prior_focal_length);
+    camera.source = CameraSource::GUESS;
+    ASSERT_FALSE(camera.HasPriorFocalLength());
     ASSERT_TRUE(camera.IsPerspective());
 
     // Ground-truth relative pose with a unit baseline and a bounded rotation so
@@ -852,7 +791,6 @@ TEST(EstimateTwoViewGeometry, SharedFocal) {
 }
 
 TEST(EstimateTwoViewGeometry, OneSidedFocal) {
-  SetPRNGSeed(0);
   // Two distinct cameras where exactly one has a known focal length route to
   // the one-sided focal solver, which recovers the relative pose jointly with
   // the unknown focal of the other. The pair is run in both orders, so that the
@@ -872,14 +810,14 @@ TEST(EstimateTwoViewGeometry, OneSidedFocal) {
         kUncalibFocal,
         /*width=*/2048,
         /*height=*/2048);
-    uncalib_camera.has_prior_focal_length = false;
+    uncalib_camera.source = CameraSource::GUESS;
     Camera calib_camera = Camera::CreateFromModelId(
         /*camera_id=*/2,
         model_id,
         kCalibFocal,
         /*width=*/2048,
         /*height=*/2048);
-    calib_camera.has_prior_focal_length = true;
+    calib_camera.source = CameraSource::USER;
 
     // Ground-truth relative pose with a unit baseline and a bounded rotation so
     // the point cloud is visible in both views. Unlike the shared-focal case no
@@ -1102,7 +1040,7 @@ TEST(EstimateTwoViewGeometry, SphericalAndUncalibratedPerspective) {
   // camera would carry COLMAP's default guess. The recovered focal therefore
   // cannot merely echo its input.
   Camera uncalib_camera = true_camera;
-  uncalib_camera.has_prior_focal_length = false;
+  uncalib_camera.source = CameraSource::GUESS;
   uncalib_camera.SetFocalLength(0.5 * kTrueFocal);
 
   const Camera spherical_camera =
@@ -1320,8 +1258,6 @@ TEST(EstimateTwoViewGeometry, IgnoreStationaryMatches) {
 }
 
 TEST(EstimateTwoViewGeometry, CalibratedDeterministic) {
-  SetPRNGSeed(1);
-
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
   synthetic_dataset_options.num_cameras_per_rig = 1;
@@ -1339,6 +1275,9 @@ TEST(EstimateTwoViewGeometry, CalibratedDeterministic) {
       synthetic_dataset_options, synthetic_noise_options);
 
   TwoViewGeometryOptions two_view_geometry_options;
+  // This test verifies RANSAC seed reproducibility, not the default calibration
+  // verification boundary. Leave margin for platform-dependent inlier counts.
+  two_view_geometry_options.min_E_F_inlier_ratio = 0.8;
   two_view_geometry_options.ransac_options.random_seed = 42;
   const TwoViewGeometry geometry1 =
       EstimateTwoViewGeometry(test_data.camera1,
@@ -1377,8 +1316,6 @@ TEST(EstimateTwoViewGeometry, CalibratedDeterministic) {
 }
 
 TEST(EstimateTwoViewGeometry, UncalibratedDeterministic) {
-  SetPRNGSeed(1);
-
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
   synthetic_dataset_options.num_cameras_per_rig = 1;
@@ -1430,8 +1367,6 @@ TEST(EstimateTwoViewGeometry, UncalibratedDeterministic) {
 }
 
 TEST(EstimateTwoViewGeometry, UncalibratedDegensac) {
-  SetPRNGSeed(1);
-
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
   synthetic_dataset_options.num_cameras_per_rig = 1;
@@ -1464,8 +1399,6 @@ TEST(EstimateTwoViewGeometry, UncalibratedDegensac) {
 }
 
 TEST(EstimateTwoViewGeometry, PlanarOrPanoramicDeterministic) {
-  SetPRNGSeed(1);
-
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 1;
   synthetic_dataset_options.num_cameras_per_rig = 2;
@@ -1491,8 +1424,6 @@ TEST(EstimateTwoViewGeometry, PlanarOrPanoramicDeterministic) {
                               two_view_geometry_options);
   EXPECT_EQ(geometry1.config,
             TwoViewGeometry::ConfigurationType::PLANAR_OR_PANORAMIC);
-  EXPECT_EQ(geometry1.H_estimation_space,
-            TwoViewGeometry::HomographyEstimationSpace::PIXEL);
 
   two_view_geometry_options.ransac_options.random_seed = 42;
   const TwoViewGeometry geometry2 =
@@ -1585,8 +1516,6 @@ RigTwoViewGeometryTestData CreateRigTwoViewGeometryTestData(
 }
 
 TEST(EstimateRigTwoViewGeometries, Nominal) {
-  SetPRNGSeed(1);
-
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
   synthetic_dataset_options.num_cameras_per_rig = 3;
@@ -1627,46 +1556,7 @@ TEST(EstimateRigTwoViewGeometries, Nominal) {
   }
 }
 
-TEST(EstimateRigTwoViewGeometries, RejectsLowAggregateInlierRatio) {
-  SetPRNGSeed(1);
-  SyntheticDatasetOptions dataset_options;
-  dataset_options.num_rigs = 2;
-  dataset_options.num_cameras_per_rig = 3;
-  dataset_options.num_frames_per_rig = 1;
-  dataset_options.num_points3D = 100;
-  dataset_options.inlier_match_ratio = 0.75;
-  dataset_options.camera_has_prior_focal_length = true;
-  const auto data = CreateRigTwoViewGeometryTestData(dataset_options);
-  TwoViewGeometryOptions options;
-  options.ransac_options.random_seed = 42;
-  options.ransac_options.min_num_trials = 1000;
-  auto estimate = [&]() {
-    return EstimateRigTwoViewGeometries(data.rig1,
-                                        data.rig2,
-                                        data.reconstruction.Images(),
-                                        data.reconstruction.Cameras(),
-                                        data.matches,
-                                        options);
-  };
-  const auto accepted = estimate();
-  ASSERT_FALSE(accepted.empty());
-  size_t num_matches = 0;
-  size_t num_inliers = 0;
-  for (const auto& pair : data.matches) {
-    num_matches += pair.second.size();
-  }
-  for (const auto& pair : accepted) {
-    num_inliers += pair.second.inlier_matches.size();
-  }
-  ASSERT_GT(num_inliers, options.min_num_inliers);
-  ASSERT_LT(static_cast<double>(num_inliers) / num_matches, 0.95);
-  options.min_inlier_ratio = 0.95;
-  EXPECT_TRUE(estimate().empty());
-}
-
 TEST(EstimateMultipleTwoViewGeometries, SingleGeometry) {
-  SetPRNGSeed(1);
-
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
   synthetic_dataset_options.num_cameras_per_rig = 1;
@@ -1692,8 +1582,6 @@ TEST(EstimateMultipleTwoViewGeometries, SingleGeometry) {
 }
 
 TEST(EstimateMultipleTwoViewGeometries, NoGeometry) {
-  SetPRNGSeed(1);
-
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
   synthetic_dataset_options.num_cameras_per_rig = 1;
@@ -1720,8 +1608,6 @@ TEST(EstimateMultipleTwoViewGeometries, NoGeometry) {
 }
 
 TEST(EstimateMultipleTwoViewGeometries, MultipleGeometries) {
-  SetPRNGSeed(1);
-
   // Create two separate synthetic datasets with different poses.
 
   Reconstruction reconstruction1;
@@ -1796,8 +1682,6 @@ TEST(EstimateMultipleTwoViewGeometries, MultipleGeometries) {
 }
 
 TEST(MaybeDecomposeRelativePoses, Nominal) {
-  SetPRNGSeed(42);
-
   auto database = Database::Open(kInMemorySqliteDatabasePath);
 
   Reconstruction reconstruction;
@@ -1844,8 +1728,6 @@ TEST(MaybeDecomposeRelativePoses, Nominal) {
 // The pose survives a wrong focal (it comes from E alone); tri_angle, measured
 // between the rays, does not.
 TEST(MaybeDecomposeRelativePoses, UsesSolverEstimatedIntrinsics) {
-  SetPRNGSeed(42);
-
   auto database = Database::Open(kInMemorySqliteDatabasePath);
 
   Reconstruction reconstruction;
@@ -1896,7 +1778,7 @@ TEST(MaybeDecomposeRelativePoses, UsesSolverEstimatedIntrinsics) {
   Camera default_camera = true_camera;
   default_camera.SetFocalLength(
       1.2 * std::max(true_camera.width, true_camera.height));
-  default_camera.has_prior_focal_length = false;
+  default_camera.source = CameraSource::GUESS;
   ASSERT_GT(
       std::abs(default_camera.FocalLength() / true_camera.FocalLength() - 1.0),
       0.1);
@@ -1941,8 +1823,6 @@ TEST(MaybeDecomposeRelativePoses, UsesSolverEstimatedIntrinsics) {
 // matrix from the inlier matches instead of crashing in
 // EstimateTwoViewGeometryPose's THROW_CHECK on geometry->E/F/H.
 TEST(MaybeDecomposeRelativePoses, MissingMatrixFromOldDatabase) {
-  SetPRNGSeed(42);
-
   auto database = Database::Open(kInMemorySqliteDatabasePath);
 
   Reconstruction reconstruction;
@@ -1975,6 +1855,57 @@ TEST(MaybeDecomposeRelativePoses, MissingMatrixFromOldDatabase) {
   TwoViewGeometry geometry_after = corr_graph->ExtractTwoViewGeometry(
       1, 2, /*extract_inlier_matches=*/false);
   EXPECT_TRUE(geometry_after.cam2_from_cam1.has_value());
+}
+
+TEST(ExtractMatchedCamRaysWithJac, Nominal) {
+  const Camera camera1 =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100.0, 200, 200);
+  Camera camera2 =
+      Camera::CreateFromModelId(2, CameraModelId::kOpenCV, 100.0, 100, 200);
+  camera2.params[4] = -0.5;
+  camera2.params[5] = 0.5;
+  camera2.params[6] = -0.5;
+
+  const std::vector<Eigen::Vector2d> points1 = {{80.0, 120.0}, {110.0, 90.0}};
+  // The principal point unprojects cleanly, whereas (50, 150) fails iterative
+  // undistortion.
+  const std::vector<Eigen::Vector2d> points2 = {{50.0, 100.0}, {50.0, 150.0}};
+  ASSERT_TRUE(camera2.CamRayFromImgWithJac(points2[0]).has_value());
+  ASSERT_FALSE(camera2.CamRayFromImgWithJac(points2[1]).has_value());
+  const FeatureMatches matches = {{1, 0}, {0, 1}};
+
+  const CamRayWithJac expected_ray1_match0 =
+      *camera1.CamRayFromImgWithJac(points1[1]);
+  const CamRayWithJac expected_ray2_match0 =
+      *camera2.CamRayFromImgWithJac(points2[0]);
+  const CamRayWithJac expected_ray1_match1 =
+      *camera1.CamRayFromImgWithJac(points1[0]);
+
+  {
+    const auto [rays1, rays2] = ExtractMatchedCamRaysWithJac(
+        camera1, points1, camera2, points2, matches);
+    ASSERT_EQ(rays1.size(), 2);
+    ASSERT_EQ(rays2.size(), 2);
+    EXPECT_EQ(rays1[0].ray, expected_ray1_match0.ray);
+    EXPECT_EQ(rays1[0].jacobian, expected_ray1_match0.jacobian);
+    EXPECT_EQ(rays2[0].ray, expected_ray2_match0.ray);
+    EXPECT_EQ(rays2[0].jacobian, expected_ray2_match0.jacobian);
+    EXPECT_EQ(rays1[1].ray, expected_ray1_match1.ray);
+    EXPECT_EQ(rays1[1].jacobian, expected_ray1_match1.jacobian);
+    EXPECT_TRUE(rays2[1].ray.isZero());
+    EXPECT_TRUE(rays2[1].jacobian.isZero());
+  }
+
+  {
+    const auto [rays1, rays2] = ExtractMatchedCamRaysWithJac(
+        camera1, points1, camera2, points2, matches, /*skip_invalid=*/true);
+    ASSERT_EQ(rays1.size(), 1);
+    ASSERT_EQ(rays2.size(), 1);
+    EXPECT_EQ(rays1[0].ray, expected_ray1_match0.ray);
+    EXPECT_EQ(rays1[0].jacobian, expected_ray1_match0.jacobian);
+    EXPECT_EQ(rays2[0].ray, expected_ray2_match0.ray);
+    EXPECT_EQ(rays2[0].jacobian, expected_ray2_match0.jacobian);
+  }
 }
 
 }  // namespace

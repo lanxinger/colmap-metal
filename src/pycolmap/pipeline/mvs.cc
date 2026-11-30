@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/exe/mvs.h"
 
 #include "colmap/mvs/fusion.h"
@@ -48,8 +50,8 @@ void PatchMatchStereo(
   static_cast<void>(options);
   static_cast<void>(config_path);
   static_cast<void>(cancellation_token);
-  LOG(FATAL_THROW) << "Dense stereo reconstruction requires CUDA or Metal, "
-                      "neither of which is available in this build.";
+  LOG(FATAL_THROW) << "Dense stereo reconstruction requires CUDA, HIP, or "
+                      "Metal, none of which is available in this build.";
 #endif
 }
 
@@ -179,7 +181,7 @@ void BindMVS(py::module& m) {
         py::arg_v("options", mvs::PatchMatchOptions(), "PatchMatchOptions()"),
         "config_path"_a = "",
         "cancellation_token"_a = py::none(),
-        "Runs Patch-Match-Stereo (requires CUDA or Metal)",
+        "Runs Patch-Match-Stereo (requires CUDA, HIP, or Metal)",
         py::call_guard<py::gil_scoped_release>());
 
   using SFOpts = mvs::StereoFusionOptions;

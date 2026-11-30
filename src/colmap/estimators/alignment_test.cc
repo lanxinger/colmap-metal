@@ -1,41 +1,16 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/estimators/alignment.h"
 
 #include "colmap/geometry/rigid3_matchers.h"
 #include "colmap/geometry/sim3.h"
 #include "colmap/math/random.h"
+#include "colmap/math/random_eigen.h"
 #include "colmap/scene/reconstruction.h"
 #include "colmap/scene/synthetic.h"
 #include "colmap/util/hash_containers.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -43,8 +18,8 @@ namespace {
 
 Sim3d TestSim3d() {
   return Sim3d(RandomUniformReal<double>(0.5, 2),
-               Eigen::Quaterniond::UnitRandom(),
-               Eigen::Vector3d::Random());
+               RandomEigenQuaterniond(),
+               RandomEigenVectord<3>());
 }
 
 void ExpectEqualSim3d(const Sim3d& gt_tgt_from_src, const Sim3d& tgt_from_src) {
@@ -123,20 +98,46 @@ TEST(Alignment, AlignReconstructionToPosePriors) {
     pose_prior.corr_data_id = image.DataId();
     pose_prior.coordinate_system = PosePrior::CoordinateSystem::CARTESIAN;
     pose_prior.position = image.ProjectionCenter();
-    pose_prior.position_covariance = 1e-2 * Eigen::Matrix3d::Identity();
   }
 
   RANSACOptions ransac_options;
   ransac_options.max_error = 1e-2;
 
   Sim3d tgt_from_src;
-  ASSERT_TRUE(
-      AlignReconstructionToPosePriors(src_reconstruction,
-                                      tgt_pose_priors,
-                                      ransac_options,
-                                      /*prior_position_fallback_stddev=*/1.0,
-                                      &tgt_from_src));
+  ASSERT_TRUE(AlignReconstructionToPosePriors(
+      src_reconstruction, tgt_pose_priors, ransac_options, &tgt_from_src));
   ExpectEqualSim3d(gt_tgt_from_src, tgt_from_src);
+
+  std::vector<PosePrior> undefined_priors = tgt_pose_priors;
+  for (PosePrior& pose_prior : undefined_priors) {
+    pose_prior.coordinate_system = PosePrior::CoordinateSystem::UNDEFINED;
+  }
+  Sim3d undefined_tgt_from_src;
+  ASSERT_TRUE(AlignReconstructionToPosePriors(src_reconstruction,
+                                              undefined_priors,
+                                              ransac_options,
+                                              &undefined_tgt_from_src));
+  ExpectEqualSim3d(gt_tgt_from_src, undefined_tgt_from_src);
+
+  std::vector<PosePrior> wgs84_priors = tgt_pose_priors;
+  wgs84_priors[0].coordinate_system = PosePrior::CoordinateSystem::WGS84;
+  EXPECT_THAT(
+      [&]() {
+        AlignReconstructionToPosePriors(
+            src_reconstruction, wgs84_priors, ransac_options, &tgt_from_src);
+      },
+      testing::ThrowsMessage<std::invalid_argument>(
+          testing::HasSubstr("Cartesian coordinate system")));
+
+  // Without covariances, the maximum error cannot be derived automatically.
+  ransac_options.max_error = 0.0;
+  EXPECT_THAT(
+      [&]() {
+        AlignReconstructionToPosePriors(
+            src_reconstruction, tgt_pose_priors, ransac_options, &tgt_from_src);
+      },
+      testing::ThrowsMessage<std::invalid_argument>(
+          testing::HasSubstr("ransac_options.max_error > 0")));
 }
 
 TEST(Alignment, AlignReconstructionToPosePriorsWithAutomaticMaxError) {
@@ -159,12 +160,8 @@ TEST(Alignment, AlignReconstructionToPosePriorsWithAutomaticMaxError) {
   RANSACOptions ransac_options;
   ransac_options.max_error = 0.0;
   Sim3d tgt_from_src;
-  ASSERT_TRUE(
-      AlignReconstructionToPosePriors(src_reconstruction,
-                                      tgt_pose_priors,
-                                      ransac_options,
-                                      /*prior_position_fallback_stddev=*/1.0,
-                                      &tgt_from_src));
+  ASSERT_TRUE(AlignReconstructionToPosePriors(
+      src_reconstruction, tgt_pose_priors, ransac_options, &tgt_from_src));
   ExpectEqualSim3d(gt_tgt_from_src, tgt_from_src);
 }
 

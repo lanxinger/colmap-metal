@@ -71,7 +71,7 @@ Scene MakeScene(const size_t camera_count = 5,
   auto camera = colmap::Camera::CreateFromModelId(
       1, colmap::CameraModelId::kOpenCV, 760, 640, 480);
   camera.params = {760, 750, 319, 241, 0.025, -0.008, 0.0002, -0.0001};
-  camera.has_prior_focal_length = true;
+  camera.source = colmap::CameraSource::USER;
   scene.reconstruction.AddCameraWithTrivialRig(camera);
 
   const Rigid3d world_from_scene(

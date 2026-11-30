@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/image/undistortion.h"
 
@@ -36,6 +9,8 @@
 #include "colmap/math/math.h"
 #include "colmap/sensor/models.h"
 #include "colmap/util/hash_containers.h"
+
+#include <algorithm>
 
 namespace colmap {
 namespace {
@@ -78,7 +53,20 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
   // here too rather than dereferencing the (empty) focal-length parameters.
   THROW_CHECK(camera.IsPerspective());
 
-  Camera undistorted_camera;
+  if (options.target_camera.has_value()) {
+    THROW_CHECK(options.target_camera->model_id ==
+                PinholeCameraModel::model_id);
+    THROW_CHECK_GT(options.target_camera->width, 0);
+    THROW_CHECK_GT(options.target_camera->height, 0);
+    THROW_CHECK(options.target_camera->VerifyParams());
+    THROW_CHECK_GT(options.target_camera->FocalLengthX(), 0);
+    THROW_CHECK_GT(options.target_camera->FocalLengthY(), 0);
+    Camera undistorted_camera = *options.target_camera;
+    undistorted_camera.camera_id = camera.camera_id;
+    return undistorted_camera;
+  }
+
+  Camera undistorted_camera = camera;
   undistorted_camera.model_id = PinholeCameraModel::model_id;
   undistorted_camera.width = camera.width;
   undistorted_camera.height = camera.height;
@@ -130,8 +118,8 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
   }
 
   // Scale in order to match the boundary of the undistorted image.
-  if (roi_enabled || (camera.model_id != SimplePinholeCameraModel::model_id &&
-                      camera.model_id != PinholeCameraModel::model_id)) {
+  if (camera.model_id != SimplePinholeCameraModel::model_id &&
+      camera.model_id != PinholeCameraModel::model_id) {
     // For fisheye camera, CamFromImg returns perspective-normalized coords
     // where |cam_point| = tan(theta). Near theta = pi/2, tan(theta) diverges:
     // border pixels outside the valid fisheye circle (common with off-center
@@ -153,7 +141,7 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
     for (size_t y = roi_min_y; y < roi_max_y; ++y) {
       // Left border.
       if (const std::optional<Eigen::Vector2d> cam_point1 =
-              camera.CamFromImg(Eigen::Vector2d(0.5, y + 0.5));
+              camera.CamFromImg(Eigen::Vector2d(roi_min_x + 0.5, y + 0.5));
           cam_point1.has_value() &&
           cam_point1->squaredNorm() < max_cam_point_norm_sq) {
         if (const std::optional<Eigen::Vector2d> undistorted_point1 =
@@ -165,7 +153,7 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
       }
       // Right border.
       if (const std::optional<Eigen::Vector2d> cam_point2 =
-              camera.CamFromImg(Eigen::Vector2d(camera.width - 0.5, y + 0.5));
+              camera.CamFromImg(Eigen::Vector2d(roi_max_x - 0.5, y + 0.5));
           cam_point2.has_value() &&
           cam_point2->squaredNorm() < max_cam_point_norm_sq) {
         if (const std::optional<Eigen::Vector2d> undistorted_point2 =
@@ -187,7 +175,7 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
     for (size_t x = roi_min_x; x < roi_max_x; ++x) {
       // Top border.
       if (const std::optional<Eigen::Vector2d> cam_point1 =
-              camera.CamFromImg(Eigen::Vector2d(x + 0.5, 0.5));
+              camera.CamFromImg(Eigen::Vector2d(x + 0.5, roi_min_y + 0.5));
           cam_point1.has_value() &&
           cam_point1->squaredNorm() < max_cam_point_norm_sq) {
         if (const std::optional<Eigen::Vector2d> undistorted_point1 =
@@ -199,7 +187,7 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
       }
       // Bottom border.
       if (const std::optional<Eigen::Vector2d> cam_point2 =
-              camera.CamFromImg(Eigen::Vector2d(x + 0.5, camera.height - 0.5));
+              camera.CamFromImg(Eigen::Vector2d(x + 0.5, roi_max_y - 0.5));
           cam_point2.has_value() &&
           cam_point2->squaredNorm() < max_cam_point_norm_sq) {
         if (const std::optional<Eigen::Vector2d> undistorted_point2 =
@@ -237,8 +225,8 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
                             max_scale_y * (1.0 - options.blank_pixels));
 
     // Clip the scaling factors.
-    scale_x = Clamp(scale_x, options.min_scale, options.max_scale);
-    scale_y = Clamp(scale_y, options.min_scale, options.max_scale);
+    scale_x = std::clamp(scale_x, options.min_scale, options.max_scale);
+    scale_y = std::clamp(scale_y, options.min_scale, options.max_scale);
 
     // Scale undistorted camera dimensions.
     const size_t orig_undistorted_camera_width = undistorted_camera.width;
@@ -300,18 +288,22 @@ void UndistortImage(const UndistortCameraOptions& options,
   // larger than the measured CPU cost. Already-undistorted cameras use the
   // clone/rescale fast path in WarpImageBetweenCameras.
   constexpr size_t kMinPixelsForMetalWarp = 1024 * 1024;
-  if (!distorted_camera.IsUndistorted() &&
+  if (options.warp_options.interpolation ==
+          WarpImageOptions::Interpolation::kBilinear &&
+      !distorted_camera.IsUndistorted() &&
       distorted_camera.width * distorted_camera.height >=
           kMinPixelsForMetalWarp) {
     warped_with_metal =
-        internal::WarpImageBetweenCamerasMetal(distorted_camera,
+        internal::WarpImageBetweenCamerasMetal(options.warp_options,
+                                               distorted_camera,
                                                *undistorted_camera,
                                                distorted_bitmap,
                                                undistorted_bitmap);
   }
 #endif
   if (!warped_with_metal) {
-    WarpImageBetweenCameras(distorted_camera,
+    WarpImageBetweenCameras(options.warp_options,
+                            distorted_camera,
                             *undistorted_camera,
                             distorted_bitmap,
                             undistorted_bitmap);
@@ -320,24 +312,28 @@ void UndistortImage(const UndistortCameraOptions& options,
   distorted_bitmap.CloneMetadata(undistorted_bitmap);
 }
 
+bool IsUndistortionNoOp(const UndistortCameraOptions& options,
+                        const Camera& camera) {
+  // The target camera only applies to perspective cameras.
+  return options.max_image_size < 0 &&
+         (camera.IsSpherical() ||
+          (camera.IsPerspectivePinhole() && camera.IsUndistorted() &&
+           !options.target_camera.has_value() && options.roi_min_x == 0.0 &&
+           options.roi_min_y == 0.0 && options.roi_max_x == 1.0 &&
+           options.roi_max_y == 1.0));
+}
+
 void UndistortReconstruction(const UndistortCameraOptions& options,
                              Reconstruction* reconstruction) {
   const NodeHashMap<camera_t, Camera> distorted_cameras =
       reconstruction->Cameras();
   // Leave a camera unchanged exactly when the image undistortion also copies
   // its images through unchanged, so that the reconstruction stays consistent
-  // with the output images (see COLMAPUndistorter::Undistort). Both spherical
-  // cameras (e.g. EQUIRECTANGULAR, which have no pinhole image plane to
-  // undistort to) and already-undistorted perspective cameras are otherwise
-  // copied through as-is. When a max_image_size is requested, they are still
-  // resized to match the rescaled output images: perspective cameras through
-  // undistortion, spherical cameras by resizing to a smaller image of the same
-  // model.
-  const auto keep_unchanged = [&options](const Camera& camera) {
-    return camera.IsUndistorted() && options.max_image_size < 0;
-  };
+  // with the output images (see IsUndistortionNoOp). Otherwise, spherical
+  // cameras are only resized to max_image_size, keeping their model, and all
+  // other cameras are undistorted to a pinhole camera.
   for (const auto& [camera_id, distorted_camera] : distorted_cameras) {
-    if (keep_unchanged(distorted_camera)) {
+    if (IsUndistortionNoOp(options, distorted_camera)) {
       continue;
     }
     Camera& undistorted_camera = reconstruction->Camera(camera_id);
@@ -355,7 +351,7 @@ void UndistortReconstruction(const UndistortCameraOptions& options,
     Image& image = reconstruction->Image(distorted_image.first);
     const Camera& distorted_camera = distorted_cameras.at(image.CameraId());
     // Cameras left unchanged above need no observation rewrite.
-    if (keep_unchanged(distorted_camera)) {
+    if (IsUndistortionNoOp(options, distorted_camera)) {
       continue;
     }
     const Camera& undistorted_camera = *image.CameraPtr();
@@ -497,12 +493,14 @@ void RectifyAndUndistortStereoImages(const UndistortCameraOptions& options,
   RectifyStereoCameras(
       *undistorted_camera, *undistorted_camera, cam2_from_cam1, &H1, &H2, Q);
 
-  WarpImageWithHomographyBetweenCameras(H1.inverse(),
+  WarpImageWithHomographyBetweenCameras(options.warp_options,
+                                        H1.inverse(),
                                         distorted_camera1,
                                         *undistorted_camera,
                                         distorted_image1,
                                         undistorted_image1);
-  WarpImageWithHomographyBetweenCameras(H2.inverse(),
+  WarpImageWithHomographyBetweenCameras(options.warp_options,
+                                        H2.inverse(),
                                         distorted_camera2,
                                         *undistorted_camera,
                                         distorted_image2,

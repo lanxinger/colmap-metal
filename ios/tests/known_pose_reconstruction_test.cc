@@ -52,7 +52,7 @@ void ReconstructPerturbedPoses(size_t supported_cameras,
   auto camera = colmap::Camera::CreateFromModelId(
       1, colmap::CameraModelId::kOpenCV, 760, 640, 480);
   camera.params = {760, 750, 319, 241, 0.025, -0.008, 0.0002, -0.0001};
-  camera.has_prior_focal_length = true;
+  camera.source = colmap::CameraSource::USER;
   camera.camera_id = database->WriteCamera(camera);
   colmap::Rig rig;
   rig.AddRefSensor(camera.SensorId());

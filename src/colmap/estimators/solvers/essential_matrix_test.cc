@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/geometry/essential_matrix.h"
 
@@ -35,8 +8,6 @@
 #include "colmap/optim/loransac.h"
 #include "colmap/scene/camera.h"
 #include "colmap/util/eigen_alignment.h"
-
-#include <limits>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -120,7 +91,6 @@ class EssentialMatrixFivePointEstimatorTests
     : public ::testing::TestWithParam<size_t> {};
 
 TEST_P(EssentialMatrixFivePointEstimatorTests, Nominal) {
-  SetPRNGSeed(0);
   const size_t kNumRays = GetParam();
   // The minimal case has no redundancy, so it conditions its sample to stay
   // well-posed and accepts the solver's numerical accuracy with a looser
@@ -159,7 +129,6 @@ class EssentialMatrixEightPointEstimatorTests
     : public ::testing::TestWithParam<size_t> {};
 
 TEST_P(EssentialMatrixEightPointEstimatorTests, Nominal) {
-  SetPRNGSeed(0);
   const size_t kNumRays = GetParam();
   for (size_t k = 0; k < 1; ++k) {
     const Rigid3d cam2_from_cam1 = TestCam2FromCam1();
@@ -195,7 +164,6 @@ std::vector<CamRayWithJac> WithJacobians(
 
 // Refine recovers the true pose from a perturbed initial E on exact rays.
 TEST(EssentialMatrixTangentSampsonEstimator, RefineRecoversPose) {
-  SetPRNGSeed(0);
   const Camera camera = Camera::CreateFromModelId(
       1, CameraModelId::kEquirectangular, /*focal_length=*/0.0, 1000, 500);
   for (size_t k = 0; k < 30; ++k) {
@@ -229,28 +197,8 @@ TEST(EssentialMatrixTangentSampsonEstimator, RefineRecoversPose) {
   }
 }
 
-TEST(EssentialMatrixTangentSampsonEstimator, RejectsNonFiniteJacobian) {
-  SetPRNGSeed(0);
-  const Camera camera = Camera::CreateFromModelId(
-      1, CameraModelId::kEquirectangular, /*focal_length=*/0.0, 1000, 500);
-  const Rigid3d cam2_from_cam1 = TestCam2FromCam1();
-  std::vector<Eigen::Vector3d> rays1;
-  std::vector<Eigen::Vector3d> rays2;
-  RandomEpipolarCorrespondences(
-      cam2_from_cam1, 50, /*reject_degenerate=*/false, rays1, rays2);
-  std::vector<CamRayWithJac> crj1 = WithJacobians(camera, rays1);
-  const std::vector<CamRayWithJac> crj2 = WithJacobians(camera, rays2);
-  crj1[0].jacobian.setConstant(std::numeric_limits<double>::quiet_NaN());
-  const Eigen::Matrix3d original = EssentialMatrixFromPose(cam2_from_cam1);
-  Eigen::Matrix3d E = original;
-
-  EXPECT_FALSE(EssentialMatrixTangentSampsonEstimator::Refine(crj1, crj2, &E));
-  EXPECT_EQ(E, original);
-}
-
 // The LO-RANSAC estimator recovers the pose despite 30% gross outliers.
 TEST(EssentialMatrixTangentSampsonEstimator, LORANSACWithOutliers) {
-  SetPRNGSeed(0);
   const Camera camera = Camera::CreateFromModelId(
       1, CameraModelId::kEquirectangular, /*focal_length=*/0.0, 1000, 500);
   for (size_t k = 0; k < 10; ++k) {

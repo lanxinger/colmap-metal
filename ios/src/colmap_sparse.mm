@@ -80,7 +80,7 @@ colmap::Camera MakeCamera(const cm_sparse_camera& source) {
   camera.width = source.width;
   camera.height = source.height;
   camera.params.assign(source.params, source.params + count);
-  camera.has_prior_focal_length = true;
+  camera.source = colmap::CameraSource::USER;
   Require(source.width >= 32 && source.height >= 32 && source.width <= 8192 &&
               source.height <= 8192 && uint64_t(source.width) * source.height <= 16000000,
           CM_SPARSE_INVALID_ARGUMENT,
@@ -270,11 +270,7 @@ void GuideMatches(sift_metal::SiftMetalMatcher& matcher,
   const bool homography =
       geometry->H && (geometry->config == G::PLANAR || geometry->config == G::PANORAMIC ||
                       geometry->config == G::PLANAR_OR_PANORAMIC);
-  // Preserve verified inliers for ray homographies. The pixel Metal kernel
-  // cannot evaluate those coordinates; the mobile pilot does not expand them.
-  if ((!essential && !fundamental && !homography) ||
-      (homography && geometry->H_estimation_space == G::HomographyEstimationSpace::CAMERA_RAY))
-    return;
+  if (!essential && !fundamental && !homography) return;
   const Eigen::Matrix3d& matrix = homography  ? *geometry->H
                                   : essential ? *geometry->E
                                               : *geometry->F;

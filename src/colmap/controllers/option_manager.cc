@@ -1,47 +1,26 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/controllers/option_manager.h"
 
+#include "colmap/calibration/anycalib.h"
+#include "colmap/calibration/single_view_calibrator.h"
 #include "colmap/controllers/global_pipeline.h"
 #include "colmap/controllers/hierarchical_pipeline.h"
 #include "colmap/controllers/image_reader.h"
 #include "colmap/controllers/incremental_pipeline.h"
 #include "colmap/controllers/pairing.h"
+#include "colmap/sensor/models.h"
 #ifdef CASPAR_ENABLED
 #include "colmap/estimators/bundle_adjustment_caspar.h"
 #endif
 #include "colmap/estimators/bundle_adjustment_ceres.h"
 #include "colmap/estimators/global_positioning.h"
 #include "colmap/estimators/gravity_refinement.h"
+#include "colmap/estimators/rotation_averaging_ceres.h"
+#include "colmap/estimators/rotation_averaging_l1_irls.h"
 #include "colmap/estimators/two_view_geometry.h"
 #include "colmap/feature/aliked.h"
+#include "colmap/feature/flexglue.h"
 #include "colmap/feature/loma.h"
 #include "colmap/feature/sift.h"
 #if defined(COLMAP_MVS_ENABLED)
@@ -56,6 +35,7 @@
 #include "colmap/scene/reconstruction_clustering.h"
 #include "colmap/ui/render_options.h"
 #include "colmap/util/file.h"
+#include "colmap/util/misc.h"
 #include "colmap/util/version.h"
 
 namespace config = boost::program_options;
@@ -117,11 +97,34 @@ CeresSparseLinearAlgebraLibraryTypeFromString(const std::string_view value) {
   return type;
 }
 
+// Formats values as a help text listing all valid values of an option,
+// e.g. "{C1, C2, C3}".
+template <typename T>
+std::string EnumHelpText(const std::vector<T>& values) {
+  return "{" + VectorToCSV(values) + "}";
+}
+
+// The user-facing camera model names (e.g. "SIMPLE_PINHOLE") differ from the
+// CameraModelId enumerator names (kSimplePinhole) for every model, so this
+// cannot use CameraModelIdStrings().
+std::string MakeCameraModelsHelpText() {
+  const std::vector<CameraModelId> model_ids =
+      CameraModelIdValues([](CameraModelId model_id) {
+        return model_id != CameraModelId::kInvalid;
+      });
+  std::vector<std::string> model_names;
+  model_names.reserve(model_ids.size());
+  for (const CameraModelId model_id : model_ids) {
+    model_names.push_back(CameraModelIdToName(model_id));
+  }
+  return EnumHelpText(model_names);
+}
 }  // namespace
 
 OptionManager::OptionManager(bool add_project_options)
     : BaseOptionManager(add_project_options) {
   image_reader = std::make_shared<ImageReaderOptions>();
+  single_view_calibration = std::make_shared<SingleViewCalibrationOptions>();
   feature_extraction = std::make_shared<FeatureExtractionOptions>();
   feature_matching = std::make_shared<FeatureMatchingOptions>();
   two_view_geometry = std::make_shared<TwoViewGeometryOptions>();
@@ -184,8 +187,10 @@ void OptionManager::ModifyForLowQuality() {
   sequential_pairing->loop_detection_num_images /= 2;
   vocab_tree_pairing->max_num_features = 256;
   vocab_tree_pairing->num_images /= 2;
-  mapper->ba_local_max_num_iterations /= 2;
-  mapper->ba_global_max_num_iterations /= 2;
+  mapper->ba_local_max_num_iterations =
+      mapper->EffBaLocalMaxNumIterations() / 2;
+  mapper->ba_global_max_num_iterations =
+      mapper->EffBaGlobalMaxNumIterations() / 2;
   mapper->ba_global_frames_ratio *= 1.2;
   mapper->ba_global_points_ratio *= 1.2;
   mapper->ba_global_max_refinements = 2;
@@ -208,8 +213,10 @@ void OptionManager::ModifyForMediumQuality() {
   sequential_pairing->loop_detection_num_images /= 1.5;
   vocab_tree_pairing->max_num_features = 1024;
   vocab_tree_pairing->num_images /= 1.5;
-  mapper->ba_local_max_num_iterations /= 1.5;
-  mapper->ba_global_max_num_iterations /= 1.5;
+  mapper->ba_local_max_num_iterations =
+      static_cast<int>(mapper->EffBaLocalMaxNumIterations() / 1.5);
+  mapper->ba_global_max_num_iterations =
+      static_cast<int>(mapper->EffBaGlobalMaxNumIterations() / 1.5);
   mapper->ba_global_frames_ratio *= 1.1;
   mapper->ba_global_points_ratio *= 1.1;
   mapper->ba_global_max_refinements = 2;
@@ -253,6 +260,7 @@ void OptionManager::ModifyForExtremeQuality() {
 
 void OptionManager::AddAllOptions() {
   BaseOptionManager::AddAllOptions();
+  AddSingleViewCalibrationOptions();
   AddFeatureExtractionOptions();
   AddFeatureMatchingOptions();
   AddTwoViewGeometryOptions();
@@ -264,6 +272,7 @@ void OptionManager::AddAllOptions() {
   AddImportedPairingOptions();
   AddBundleAdjustmentOptions();
   AddMapperOptions();
+  AddGlobalMapperOptions();
 #if defined(COLMAP_MVS_ENABLED)
   AddPatchMatchStereoOptions();
   AddStereoFusionOptions();
@@ -276,14 +285,50 @@ void OptionManager::AddAllOptions() {
   AddRenderOptions();
 }
 
-void OptionManager::AddFeatureExtractionOptions() {
-  if (added_feature_extraction_options_) {
+void OptionManager::AddSingleViewCalibrationOptions() {
+  if (!RegisterOptionGroupOnce("single_view_calibration")) {
     return;
   }
-  added_feature_extraction_options_ = true;
+
+  AddDefaultEnumOption("SingleViewCalibration.type",
+                       &single_view_calibration->type,
+                       SingleViewCalibratorTypeToString,
+                       SingleViewCalibratorTypeFromString);
+  AddDefaultOption("SingleViewCalibration.camera_model",
+                   &single_view_calibration->camera_model);
+  AddDefaultOption("SingleViewCalibration.num_threads",
+                   &single_view_calibration->num_threads);
+  AddDefaultOption("SingleViewCalibration.use_gpu",
+                   &single_view_calibration->use_gpu);
+  AddDefaultOption("SingleViewCalibration.gpu_index",
+                   &single_view_calibration->gpu_index);
+  AddDefaultOption("SingleViewCalibration.min_focal_length_ratio",
+                   &single_view_calibration->min_focal_length_ratio);
+  AddDefaultOption("SingleViewCalibration.max_focal_length_ratio",
+                   &single_view_calibration->max_focal_length_ratio);
+  AddDefaultOption("SingleViewCalibration.max_extra_param",
+                   &single_view_calibration->max_extra_param);
+  AddDefaultOption("SingleViewCalibration.anycalib_model_path",
+                   &single_view_calibration->anycalib->model_path);
+  AddDefaultOption(
+      "SingleViewCalibration.max_num_iterations",
+      &single_view_calibration->anycalib->fitting.max_num_iterations);
+  AddDefaultOption("SingleViewCalibration.max_num_points",
+                   &single_view_calibration->anycalib->fitting.max_num_points);
+  AddDefaultOption(
+      "SingleViewCalibration.prior_focal_length_weight",
+      &single_view_calibration->anycalib->fitting.prior_focal_length_weight);
+}
+
+void OptionManager::AddFeatureExtractionOptions() {
+  if (!RegisterOptionGroupOnce("feature_extraction")) {
+    return;
+  }
 
   AddDefaultOption("ImageReader.mask_path", &image_reader->mask_path);
-  AddDefaultOption("ImageReader.camera_model", &image_reader->camera_model);
+  AddDefaultOption("ImageReader.camera_model",
+                   &image_reader->camera_model,
+                   MakeCameraModelsHelpText());
   AddDefaultOption("ImageReader.single_camera", &image_reader->single_camera);
   AddDefaultOption("ImageReader.single_camera_per_folder",
                    &image_reader->single_camera_per_folder);
@@ -297,10 +342,14 @@ void OptionManager::AddFeatureExtractionOptions() {
   AddDefaultOption("ImageReader.camera_mask_path",
                    &image_reader->camera_mask_path);
 
-  AddDefaultEnumOption("FeatureExtraction.type",
-                       &feature_extraction->type,
-                       FeatureExtractorTypeToString,
-                       FeatureExtractorTypeFromString);
+  AddDefaultEnumOption(
+      "FeatureExtraction.type",
+      &feature_extraction->type,
+      FeatureExtractorTypeToString,
+      FeatureExtractorTypeFromString,
+      EnumHelpText(FeatureExtractorTypeStrings([](FeatureExtractorType type) {
+        return type != FeatureExtractorType::UNDEFINED;
+      })));
   AddDefaultOption("FeatureExtraction.num_threads",
                    &feature_extraction->num_threads);
   AddDefaultOption("FeatureExtraction.use_gpu", &feature_extraction->use_gpu);
@@ -364,15 +413,18 @@ void OptionManager::AddFeatureExtractionOptions() {
 }
 
 void OptionManager::AddFeatureMatchingOptions() {
-  if (added_feature_matching_options_) {
+  if (!RegisterOptionGroupOnce("feature_matching")) {
     return;
   }
-  added_feature_matching_options_ = true;
 
-  AddDefaultEnumOption("FeatureMatching.type",
-                       &feature_matching->type,
-                       FeatureMatcherTypeToString,
-                       FeatureMatcherTypeFromString);
+  AddDefaultEnumOption(
+      "FeatureMatching.type",
+      &feature_matching->type,
+      FeatureMatcherTypeToString,
+      FeatureMatcherTypeFromString,
+      EnumHelpText(FeatureMatcherTypeStrings([](FeatureMatcherType type) {
+        return type != FeatureMatcherType::UNDEFINED;
+      })));
   AddDefaultOption("FeatureMatching.num_threads",
                    &feature_matching->num_threads);
   AddDefaultOption("FeatureMatching.use_gpu", &feature_matching->use_gpu);
@@ -445,13 +497,37 @@ void OptionManager::AddFeatureMatchingOptions() {
                    &feature_matching->loma->brute_force.cross_check);
   AddDefaultOption("LomaMatching.brute_force_model_path",
                    &feature_matching->loma->brute_force.model_path);
+
+  AddDefaultOption("FlexGlueMatching.image_path",
+                   &feature_matching->flexglue->image_path);
+  AddDefaultOption("FlexGlueMatching.filter_threshold",
+                   &feature_matching->flexglue->filter_threshold);
+  AddDefaultOption("FlexGlueMatching.max_distance_px",
+                   &feature_matching->flexglue->max_distance_px);
+  AddDefaultOption("FlexGlueMatching.min_covisibility",
+                   &feature_matching->flexglue->min_covisibility);
+  AddDefaultOption("FlexGlueMatching.early_stop_decay",
+                   &feature_matching->flexglue->early_stop_decay);
+  AddDefaultOption("FlexGlueMatching.feature_cache_size",
+                   &feature_matching->flexglue->feature_cache_size);
+  AddDefaultOption("FlexGlueMatching.descriptor_model_path",
+                   &feature_matching->flexglue->descriptor_model_path);
+  AddDefaultOption("FlexGlueMatching.matcher_model_path",
+                   &feature_matching->flexglue->matcher_model_path);
+  AddDefaultOption("FlexGlueMatching.matcher_model_path_fp16",
+                   &feature_matching->flexglue->matcher_model_path_fp16);
+  AddDefaultOption("FlexGlueMatching.use_fp16",
+                   &feature_matching->flexglue->use_fp16);
+  AddDefaultOption("FlexGlueMatching.num_workers_per_gpu",
+                   &feature_matching->flexglue->num_workers_per_gpu);
+  AddDefaultOption("FlexGlueMatching.num_inferences_per_gpu",
+                   &feature_matching->flexglue->num_inferences_per_gpu);
 }
 
 void OptionManager::AddTwoViewGeometryOptions() {
-  if (added_two_view_geometry_options_) {
+  if (!RegisterOptionGroupOnce("two_view_geometry")) {
     return;
   }
-  added_two_view_geometry_options_ = true;
   AddDefaultOption("TwoViewGeometry.min_num_inliers",
                    &two_view_geometry->min_num_inliers);
   AddDefaultOption("TwoViewGeometry.multiple_models",
@@ -485,10 +561,9 @@ void OptionManager::AddTwoViewGeometryOptions() {
 }
 
 void OptionManager::AddExhaustivePairingOptions() {
-  if (added_exhaustive_pairing_options_) {
+  if (!RegisterOptionGroupOnce("exhaustive_pairing")) {
     return;
   }
-  added_exhaustive_pairing_options_ = true;
 
   AddFeatureMatchingOptions();
   AddTwoViewGeometryOptions();
@@ -498,10 +573,9 @@ void OptionManager::AddExhaustivePairingOptions() {
 }
 
 void OptionManager::AddSequentialPairingOptions() {
-  if (added_sequential_pairing_options_) {
+  if (!RegisterOptionGroupOnce("sequential_pairing")) {
     return;
   }
-  added_sequential_pairing_options_ = true;
 
   AddFeatureMatchingOptions();
   AddTwoViewGeometryOptions();
@@ -537,10 +611,9 @@ void OptionManager::AddSequentialPairingOptions() {
 }
 
 void OptionManager::AddVocabTreePairingOptions() {
-  if (added_vocab_tree_pairing_options_) {
+  if (!RegisterOptionGroupOnce("vocab_tree_pairing")) {
     return;
   }
-  added_vocab_tree_pairing_options_ = true;
 
   AddFeatureMatchingOptions();
   AddTwoViewGeometryOptions();
@@ -564,10 +637,9 @@ void OptionManager::AddVocabTreePairingOptions() {
 }
 
 void OptionManager::AddSpatialPairingOptions() {
-  if (added_spatial_pairing_options_) {
+  if (!RegisterOptionGroupOnce("spatial_pairing")) {
     return;
   }
-  added_spatial_pairing_options_ = true;
 
   AddFeatureMatchingOptions();
   AddTwoViewGeometryOptions();
@@ -582,10 +654,9 @@ void OptionManager::AddSpatialPairingOptions() {
 }
 
 void OptionManager::AddTransitivePairingOptions() {
-  if (added_transitive_pairing_options_) {
+  if (!RegisterOptionGroupOnce("transitive_pairing")) {
     return;
   }
-  added_transitive_pairing_options_ = true;
 
   AddFeatureMatchingOptions();
   AddTwoViewGeometryOptions();
@@ -597,10 +668,9 @@ void OptionManager::AddTransitivePairingOptions() {
 }
 
 void OptionManager::AddImportedPairingOptions() {
-  if (added_image_pairs_pairing_options_) {
+  if (!RegisterOptionGroupOnce("imported_pairing")) {
     return;
   }
-  added_image_pairs_pairing_options_ = true;
 
   AddFeatureMatchingOptions();
   AddTwoViewGeometryOptions();
@@ -610,10 +680,9 @@ void OptionManager::AddImportedPairingOptions() {
 }
 
 void OptionManager::AddBundleAdjustmentOptions() {
-  if (added_ba_options_) {
+  if (!RegisterOptionGroupOnce("bundle_adjustment")) {
     return;
   }
-  added_ba_options_ = true;
 
   // Solver-agnostic options
   AddDefaultOption("BundleAdjustment.refine_focal_length",
@@ -635,7 +704,8 @@ void OptionManager::AddBundleAdjustmentOptions() {
   AddDefaultEnumOption("BundleAdjustment.backend",
                        &bundle_adjustment->backend,
                        BundleAdjustmentBackendToString,
-                       BundleAdjustmentBackendFromString);
+                       BundleAdjustmentBackendFromString,
+                       EnumHelpText(BundleAdjustmentBackendStrings()));
 
   // Ceres-specific options
   AddDefaultOption(
@@ -653,6 +723,9 @@ void OptionManager::AddBundleAdjustmentOptions() {
   AddDefaultOption(
       "BundleAdjustmentCeres.parameter_tolerance",
       &bundle_adjustment->ceres->solver_options.parameter_tolerance);
+  AddDefaultOption(
+      "BundleAdjustmentCeres.max_trust_region_radius",
+      &bundle_adjustment->ceres->solver_options.max_trust_region_radius);
   AddDefaultOption("BundleAdjustmentCeres.use_gpu",
                    &bundle_adjustment->ceres->use_gpu);
   AddDefaultOption("BundleAdjustmentCeres.gpu_index",
@@ -740,10 +813,9 @@ void OptionManager::AddBundleAdjustmentOptions() {
 }
 
 void OptionManager::AddMapperOptions() {
-  if (added_mapper_options_) {
+  if (!RegisterOptionGroupOnce("mapper")) {
     return;
   }
-  added_mapper_options_ = true;
 
   AddDefaultOption("Mapper.min_num_matches", &mapper->min_num_matches);
   AddDefaultOption("Mapper.ignore_watermarks", &mapper->ignore_watermarks);
@@ -816,14 +888,26 @@ void OptionManager::AddMapperOptions() {
                    &mapper->ba_use_mixed_precision_solves);
   AddDefaultOption("Mapper.ba_max_num_refinement_iterations",
                    &mapper->ba_max_num_refinement_iterations);
+  AddDefaultOption("Mapper.ba_min_num_images_gpu_solver",
+                   &mapper->ba_min_num_images_gpu_solver);
+  AddDefaultOption("Mapper.ba_max_num_images_direct_dense_cpu_solver",
+                   &mapper->ba_max_num_images_direct_dense_cpu_solver);
+  AddDefaultOption("Mapper.ba_max_num_images_direct_sparse_cpu_solver",
+                   &mapper->ba_max_num_images_direct_sparse_cpu_solver);
+  AddDefaultOption("Mapper.ba_max_num_images_direct_dense_gpu_solver",
+                   &mapper->ba_max_num_images_direct_dense_gpu_solver);
+  AddDefaultOption("Mapper.ba_max_num_images_direct_sparse_gpu_solver",
+                   &mapper->ba_max_num_images_direct_sparse_gpu_solver);
   AddDefaultEnumOption("Mapper.ba_local_backend",
                        &mapper->ba_local_backend,
                        BundleAdjustmentBackendToString,
-                       BundleAdjustmentBackendFromString);
+                       BundleAdjustmentBackendFromString,
+                       EnumHelpText(BundleAdjustmentBackendStrings()));
   AddDefaultEnumOption("Mapper.ba_global_backend",
                        &mapper->ba_global_backend,
                        BundleAdjustmentBackendToString,
-                       BundleAdjustmentBackendFromString);
+                       BundleAdjustmentBackendFromString,
+                       EnumHelpText(BundleAdjustmentBackendStrings()));
   AddDefaultOption("Mapper.ba_min_num_residuals_for_cpu_multi_threading",
                    &mapper->ba_min_num_residuals_for_cpu_multi_threading);
   AddDefaultOption("Mapper.snapshot_path", &mapper->snapshot_path);
@@ -894,10 +978,9 @@ void OptionManager::AddMapperOptions() {
 }
 
 void OptionManager::AddGlobalMapperOptions() {
-  if (added_global_mapper_options_) {
+  if (!RegisterOptionGroupOnce("global_mapper")) {
     return;
   }
-  added_global_mapper_options_ = true;
 
   // Global mapper options.
   AddDefaultOption("GlobalMapper.image_list_path",
@@ -981,7 +1064,8 @@ void OptionManager::AddGlobalMapperOptions() {
   AddDefaultEnumOption("GlobalMapper.ba_backend",
                        &global_mapper->mapper.bundle_adjustment.backend,
                        BundleAdjustmentBackendToString,
-                       BundleAdjustmentBackendFromString);
+                       BundleAdjustmentBackendFromString,
+                       EnumHelpText(BundleAdjustmentBackendStrings()));
   AddDefaultOption("GlobalMapper.ba_gpu_index",
                    &global_mapper->mapper.ba_gpu_index);
   // Bundle adjustment options (Ceres-specific).
@@ -1009,6 +1093,43 @@ void OptionManager::AddGlobalMapperOptions() {
                    &global_mapper->mapper.retriangulation.min_angle);
 
   // Rotation averaging options.
+  AddDefaultEnumOption("GlobalMapper.ra_backend",
+                       &global_mapper->mapper.rotation_averaging.backend,
+                       RotationAveragingBackendToString,
+                       RotationAveragingBackendFromString,
+                       EnumHelpText(RotationAveragingBackendStrings()));
+  // L1-IRLS-specific rotation averaging options.
+  AddDefaultOption(
+      "GlobalMapper.ra_max_num_l1_iterations",
+      &global_mapper->mapper.rotation_averaging.l1_irls->max_num_l1_iterations);
+  AddDefaultOption("GlobalMapper.ra_max_num_irls_iterations",
+                   &global_mapper->mapper.rotation_averaging.l1_irls
+                        ->max_num_irls_iterations);
+  AddDefaultOption("GlobalMapper.ra_irls_loss_parameter_sigma",
+                   &global_mapper->mapper.rotation_averaging.l1_irls
+                        ->irls_loss_parameter_sigma);
+  // Ceres-specific rotation averaging options.
+  AddDefaultEnumOption(
+      "GlobalMapper.ra_ceres_loss_function_type",
+      &global_mapper->mapper.rotation_averaging.ceres->loss_function_type,
+      CeresLossFunctionTypeToString,
+      CeresLossFunctionTypeFromString,
+      EnumHelpText(CeresLossFunctionTypeStrings()));
+  AddDefaultOption(
+      "GlobalMapper.ra_ceres_loss_function_scale",
+      &global_mapper->mapper.rotation_averaging.ceres->loss_function_scale);
+  AddDefaultOption(
+      "GlobalMapper.ra_ceres_covariance_loss_scale",
+      &global_mapper->mapper.rotation_averaging.ceres->covariance_loss_scale);
+  AddDefaultOption("GlobalMapper.ra_ceres_covariance_sigma_floor_deg",
+                   &global_mapper->mapper.rotation_averaging.ceres
+                        ->covariance_sigma_floor_deg);
+  AddDefaultOption("GlobalMapper.ra_ceres_max_num_warm_start_iterations",
+                   &global_mapper->mapper.rotation_averaging.ceres
+                        ->max_num_warm_start_iterations);
+  AddDefaultOption("GlobalMapper.ra_ceres_max_num_iterations",
+                   &global_mapper->mapper.rotation_averaging.ceres
+                        ->solver_options.max_num_iterations);
   AddDefaultOption("GlobalMapper.ra_use_gravity",
                    &global_mapper->mapper.rotation_averaging.use_gravity);
   AddDefaultOption("GlobalMapper.ra_use_stratified",
@@ -1019,7 +1140,8 @@ void OptionManager::AddGlobalMapperOptions() {
   AddDefaultEnumOption("GlobalMapper.ra_reweighting",
                        &global_mapper->mapper.rotation_averaging.reweighting,
                        RotationAveragingReweightingToString,
-                       RotationAveragingReweightingFromString);
+                       RotationAveragingReweightingFromString,
+                       EnumHelpText(RotationAveragingReweightingStrings()));
 
   // Threshold options.
   AddDefaultOption("GlobalMapper.max_angular_reproj_error_deg",
@@ -1031,10 +1153,9 @@ void OptionManager::AddGlobalMapperOptions() {
 }
 
 void OptionManager::AddHierarchicalMapperOptions() {
-  if (added_hierarchical_mapper_options_) {
+  if (!RegisterOptionGroupOnce("hierarchical_mapper")) {
     return;
   }
-  added_hierarchical_mapper_options_ = true;
 
   // The per-cluster reconstruction is configured through the incremental mapper
   // options (Mapper.*), so only the hierarchical-specific options are added
@@ -1059,10 +1180,9 @@ void OptionManager::AddHierarchicalMapperOptions() {
 }
 
 void OptionManager::AddGravityRefinerOptions() {
-  if (added_gravity_refiner_options_) {
+  if (!RegisterOptionGroupOnce("gravity_refiner")) {
     return;
   }
-  added_gravity_refiner_options_ = true;
 
   AddDefaultOption("GravityRefiner.max_outlier_ratio",
                    &gravity_refiner->max_outlier_ratio);
@@ -1073,10 +1193,9 @@ void OptionManager::AddGravityRefinerOptions() {
 }
 
 void OptionManager::AddReconstructionClustererOptions() {
-  if (added_reconstruction_clusterer_options_) {
+  if (!RegisterOptionGroupOnce("reconstruction_clusterer")) {
     return;
   }
-  added_reconstruction_clusterer_options_ = true;
 
   AddDefaultOption("ReconstructionClusterer.min_covisibility_count",
                    &reconstruction_clusterer->min_covisibility_count);
@@ -1088,10 +1207,9 @@ void OptionManager::AddReconstructionClustererOptions() {
 
 #if defined(COLMAP_MVS_ENABLED)
 void OptionManager::AddPatchMatchStereoOptions() {
-  if (added_patch_match_stereo_options_) {
+  if (!RegisterOptionGroupOnce("patch_match_stereo")) {
     return;
   }
-  added_patch_match_stereo_options_ = true;
 
   AddDefaultOption("PatchMatchStereo.max_image_size",
                    &patch_match_stereo->max_image_size);
@@ -1145,10 +1263,9 @@ void OptionManager::AddPatchMatchStereoOptions() {
 }
 
 void OptionManager::AddStereoFusionOptions() {
-  if (added_stereo_fusion_options_) {
+  if (!RegisterOptionGroupOnce("stereo_fusion")) {
     return;
   }
-  added_stereo_fusion_options_ = true;
 
   AddDefaultOption("StereoFusion.mask_path", &stereo_fusion->mask_path);
   AddDefaultOption("StereoFusion.num_threads", &stereo_fusion->num_threads);
@@ -1173,10 +1290,9 @@ void OptionManager::AddStereoFusionOptions() {
 }
 
 void OptionManager::AddPoissonMeshingOptions() {
-  if (added_poisson_meshing_options_) {
+  if (!RegisterOptionGroupOnce("poisson_meshing")) {
     return;
   }
-  added_poisson_meshing_options_ = true;
 
   AddDefaultOption("PoissonMeshing.point_weight",
                    &poisson_meshing->point_weight);
@@ -1187,10 +1303,9 @@ void OptionManager::AddPoissonMeshingOptions() {
 }
 
 void OptionManager::AddDelaunayMeshingOptions() {
-  if (added_delaunay_meshing_options_) {
+  if (!RegisterOptionGroupOnce("delaunay_meshing")) {
     return;
   }
-  added_delaunay_meshing_options_ = true;
 
   AddDefaultOption("DelaunayMeshing.max_proj_dist",
                    &delaunay_meshing->max_proj_dist);
@@ -1211,10 +1326,9 @@ void OptionManager::AddDelaunayMeshingOptions() {
 }
 
 void OptionManager::AddAdvancingFrontMeshingOptions() {
-  if (added_advancing_front_meshing_options_) {
+  if (!RegisterOptionGroupOnce("advancing_front_meshing")) {
     return;
   }
-  added_advancing_front_meshing_options_ = true;
 
   AddDefaultOption("AdvancingFrontMeshing.max_edge_length",
                    &advancing_front_meshing->max_edge_length);
@@ -1236,10 +1350,9 @@ void OptionManager::AddAdvancingFrontMeshingOptions() {
 }
 
 void OptionManager::AddMeshTextureMappingOptions() {
-  if (added_mesh_texture_mapping_options_) {
+  if (!RegisterOptionGroupOnce("mesh_texture_mapping")) {
     return;
   }
-  added_mesh_texture_mapping_options_ = true;
 
   AddDefaultOption("MeshTextureMapping.min_cos_normal_angle",
                    &mesh_texture_mapping->min_cos_normal_angle);
@@ -1262,10 +1375,9 @@ void OptionManager::AddMeshTextureMappingOptions() {
 }
 
 void OptionManager::AddMeshSimplificationOptions() {
-  if (added_mesh_simplification_options_) {
+  if (!RegisterOptionGroupOnce("mesh_simplification")) {
     return;
   }
-  added_mesh_simplification_options_ = true;
 
   AddDefaultOption("MeshSimplification.target_face_ratio",
                    &mesh_simplification->target_face_ratio);
@@ -1281,10 +1393,9 @@ void OptionManager::AddMeshSimplificationOptions() {
 #endif  // COLMAP_MVS_ENABLED
 
 void OptionManager::AddRenderOptions() {
-  if (added_render_options_) {
+  if (!RegisterOptionGroupOnce("render")) {
     return;
   }
-  added_render_options_ = true;
 
   AddDefaultOption("Render.min_track_len", &render->min_track_len);
   AddDefaultOption("Render.max_error", &render->max_error);
@@ -1295,36 +1406,13 @@ void OptionManager::AddRenderOptions() {
 }
 
 void OptionManager::Reset(bool reset_logging) {
+  // BaseOptionManager::Reset() clears the shared set of added option groups.
   BaseOptionManager::Reset(reset_logging);
-
-  added_feature_extraction_options_ = false;
-  added_feature_matching_options_ = false;
-  added_two_view_geometry_options_ = false;
-  added_exhaustive_pairing_options_ = false;
-  added_sequential_pairing_options_ = false;
-  added_vocab_tree_pairing_options_ = false;
-  added_spatial_pairing_options_ = false;
-  added_transitive_pairing_options_ = false;
-  added_image_pairs_pairing_options_ = false;
-  added_ba_options_ = false;
-  added_mapper_options_ = false;
-  added_global_mapper_options_ = false;
-  added_gravity_refiner_options_ = false;
-  added_reconstruction_clusterer_options_ = false;
-#if defined(COLMAP_MVS_ENABLED)
-  added_patch_match_stereo_options_ = false;
-  added_stereo_fusion_options_ = false;
-  added_poisson_meshing_options_ = false;
-  added_delaunay_meshing_options_ = false;
-  added_advancing_front_meshing_options_ = false;
-  added_mesh_texture_mapping_options_ = false;
-  added_mesh_simplification_options_ = false;
-#endif
-  added_render_options_ = false;
 }
 
 void OptionManager::ResetOptions(const bool reset_paths) {
   *image_reader = ImageReaderOptions();
+  *single_view_calibration = SingleViewCalibrationOptions();
   *feature_extraction = FeatureExtractionOptions();
   *feature_matching = FeatureMatchingOptions();
   *exhaustive_pairing = ExhaustivePairingOptions();
@@ -1360,6 +1448,8 @@ bool OptionManager::Check() {
   bool success = true;
 
   if (image_reader) success = success && image_reader->Check();
+  if (single_view_calibration)
+    success = success && single_view_calibration->Check();
   if (feature_extraction) success = success && feature_extraction->Check();
 
   if (feature_matching) success = success && feature_matching->Check();
@@ -1394,6 +1484,7 @@ bool OptionManager::Read(const std::filesystem::path& path,
   if (!BaseOptionManager::Read(path, allow_unregistered)) {
     return false;
   }
+  SetDefaultFlexGlueImagePath();
   return Check();
 }
 
@@ -1416,6 +1507,15 @@ void OptionManager::PostParse() {
          ReadTextFileLines(mapper_constant_camera_list_path_)) {
       mapper->constant_cameras.insert(std::stoi(line));
     }
+  }
+  SetDefaultFlexGlueImagePath();
+}
+
+void OptionManager::SetDefaultFlexGlueImagePath() {
+  if (feature_matching && feature_matching->flexglue &&
+      feature_matching->flexglue->image_path.empty() && image_path &&
+      !image_path->empty()) {
+    feature_matching->flexglue->image_path = image_path->string();
   }
 }
 

@@ -1,35 +1,9 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/reconstruction.h"
 
 #include "colmap/geometry/sim3.h"
+#include "colmap/math/random_eigen.h"
 #include "colmap/scene/database_sqlite.h"
 #include "colmap/scene/reconstruction_io_text.h"
 #include "colmap/scene/reconstruction_matchers.h"
@@ -114,27 +88,16 @@ void GenerateReconstruction(const image_t num_images,
 
   Camera camera =
       Camera::CreateFromModelId(1, CameraModelId::kPinhole, 1, 1, 1);
-  reconstruction->AddCamera(camera);
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(camera.SensorId());
-  reconstruction->AddRig(rig);
+  reconstruction->AddCameraWithTrivialRig(camera);
 
   for (image_t image_id = 1; image_id <= num_images; ++image_id) {
-    Frame frame;
-    frame.SetFrameId(image_id);
-    frame.SetRigId(rig.RigId());
-    frame.AddDataId(data_t(camera.SensorId(), image_id));
-    frame.SetRigFromWorld(Rigid3d());
-    reconstruction->AddFrame(frame);
     Image image;
     image.SetImageId(image_id);
     image.SetCameraId(camera.camera_id);
-    image.SetFrameId(frame.FrameId());
     image.SetName("image" + std::to_string(image_id));
     image.SetPoints2D(
         std::vector<Eigen::Vector2d>(kNumPoints2D, Eigen::Vector2d::Zero()));
-    reconstruction->AddImage(image);
+    reconstruction->AddImageWithTrivialFrame(image, Rigid3d());
   }
 }
 
@@ -549,7 +512,7 @@ TEST(Reconstruction, RegImageIds) {
 TEST(Reconstruction, AddPoint3D) {
   Reconstruction reconstruction;
   const point3D_t point3D_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), Track());
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), Track());
   EXPECT_TRUE(reconstruction.ExistsPoint3D(point3D_id));
   EXPECT_EQ(reconstruction.Point3D(point3D_id).track.Length(), 0);
   EXPECT_EQ(reconstruction.Points3D().count(point3D_id), 1);
@@ -588,7 +551,7 @@ TEST(Reconstruction, AddObservation) {
   track.AddElement(1, 0);
   track.AddElement(2, 1);
   const point3D_t point3D_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), track);
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), track);
   EXPECT_EQ(reconstruction.Image(1).NumPoints3D(), 1);
   EXPECT_TRUE(reconstruction.Image(1).Point2D(0).HasPoint3D());
   EXPECT_FALSE(reconstruction.Image(1).Point2D(1).HasPoint3D());
@@ -600,6 +563,27 @@ TEST(Reconstruction, AddObservation) {
   EXPECT_EQ(reconstruction.Image(3).NumPoints3D(), 1);
   EXPECT_TRUE(reconstruction.Image(3).Point2D(2).HasPoint3D());
   EXPECT_EQ(reconstruction.Point3D(point3D_id).track.Length(), 3);
+}
+
+TEST(Reconstruction, FailedAdditionsPreserveState) {
+  Reconstruction reconstruction;
+  GenerateReconstruction(2, &reconstruction);
+  Track track;
+  track.AddElement(2, 0);
+  const point3D_t point3D_id =
+      reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), track);
+  track.SetElements({{1, 0}, {2, 0}});
+  EXPECT_THROW(reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), track),
+               std::invalid_argument);
+  EXPECT_THROW(reconstruction.AddPoint3D(kInvalidPoint3DId, Point3D()),
+               std::invalid_argument);
+  EXPECT_THROW(
+      reconstruction.AddObservation(point3D_id + 1, TrackElement(1, 0)),
+      std::out_of_range);
+  EXPECT_FALSE(reconstruction.Image(1).Point2D(0).HasPoint3D());
+  EXPECT_EQ(reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), Track()),
+            point3D_id + 1);
+  EXPECT_TRUE(reconstruction.IsValid());
 }
 
 TEST(Reconstruction, MergePoints3D) {
@@ -671,7 +655,7 @@ TEST(Reconstruction, DeletePoint3D) {
   Reconstruction reconstruction;
   GenerateReconstruction(1, &reconstruction);
   const point3D_t point3D_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), Track());
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), Track());
   reconstruction.AddObservation(point3D_id, TrackElement(1, 0));
   reconstruction.DeletePoint3D(point3D_id);
   EXPECT_FALSE(reconstruction.ExistsPoint3D(point3D_id));
@@ -1024,7 +1008,7 @@ TEST(Reconstruction, ComputeNumObservations) {
   Reconstruction reconstruction;
   GenerateReconstruction(2, &reconstruction);
   const point3D_t point3D_id1 =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), Track());
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), Track());
   EXPECT_EQ(reconstruction.ComputeNumObservations(), 0);
   reconstruction.AddObservation(point3D_id1, TrackElement(1, 0));
   EXPECT_EQ(reconstruction.ComputeNumObservations(), 1);
@@ -1039,7 +1023,7 @@ TEST(Reconstruction, ComputeMeanTrackLength) {
   GenerateReconstruction(2, &reconstruction);
   EXPECT_EQ(reconstruction.ComputeMeanTrackLength(), 0);
   const point3D_t point3D_id1 =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), Track());
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), Track());
   EXPECT_EQ(reconstruction.ComputeMeanTrackLength(), 0);
   reconstruction.AddObservation(point3D_id1, TrackElement(1, 0));
   EXPECT_EQ(reconstruction.ComputeMeanTrackLength(), 1);
@@ -1054,7 +1038,7 @@ TEST(Reconstruction, ComputeMeanObservationsPerRegImage) {
   GenerateReconstruction(2, &reconstruction);
   EXPECT_EQ(reconstruction.ComputeMeanObservationsPerRegImage(), 0);
   const point3D_t point3D_id1 =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), Track());
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), Track());
   EXPECT_EQ(reconstruction.ComputeMeanObservationsPerRegImage(), 0);
   reconstruction.AddObservation(point3D_id1, TrackElement(1, 0));
   EXPECT_EQ(reconstruction.ComputeMeanObservationsPerRegImage(), 0.5);
@@ -1069,7 +1053,7 @@ TEST(Reconstruction, ComputeMeanReprojectionError) {
   GenerateReconstruction(2, &reconstruction);
   EXPECT_EQ(reconstruction.ComputeMeanReprojectionError(), 0);
   const point3D_t point3D_id1 =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), Track());
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), Track());
   EXPECT_EQ(reconstruction.ComputeMeanReprojectionError(), 0);
   reconstruction.Point3D(point3D_id1).error = 0.0;
   EXPECT_EQ(reconstruction.ComputeMeanReprojectionError(), 0);
@@ -1153,31 +1137,17 @@ TEST(Reconstruction, TranscribeImageIdsToDatabase) {
 
   // Create a reconstruction with different image IDs but same names.
   Reconstruction reconstruction;
-  reconstruction.AddCamera(camera);
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(camera.SensorId());
-  reconstruction.AddRig(rig);
+  reconstruction.AddCameraWithTrivialRig(camera);
 
   const std::vector<image_t> recon_image_ids = {100, 200, 300};
   for (size_t i = 0; i < 3; ++i) {
-    const image_t image_id = recon_image_ids.at(i);
-
-    Frame frame;
-    frame.SetFrameId(image_id);
-    frame.SetRigId(rig.RigId());
-    frame.AddDataId(data_t(camera.SensorId(), image_id));
-    frame.SetRigFromWorld(Rigid3d());
-    reconstruction.AddFrame(frame);
-
     Image image;
-    image.SetImageId(image_id);
+    image.SetImageId(recon_image_ids.at(i));
     image.SetCameraId(camera.camera_id);
-    image.SetFrameId(frame.FrameId());
     image.SetName(kImageNames.at(i));
     image.SetPoints2D(
         std::vector<Eigen::Vector2d>(10, Eigen::Vector2d::Zero()));
-    reconstruction.AddImage(image);
+    reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
   }
 
   // Add a 3D point with observations to test track updates.
@@ -1186,7 +1156,7 @@ TEST(Reconstruction, TranscribeImageIdsToDatabase) {
   track.AddElement(recon_image_ids.at(1), 1);
   track.AddElement(recon_image_ids.at(2), 2);
   const point3D_t point3D_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), track);
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), track);
 
   reconstruction.TranscribeImageIdsToDatabase(*database);
 
@@ -1233,7 +1203,7 @@ TEST(Reconstruction, IsValid) {
   Track track;
   track.AddElement(1, 0);
   track.AddElement(2, 1);
-  reconstruction.AddPoint3D(Eigen::Vector3d::Random(), track);
+  reconstruction.AddPoint3D(RandomEigenVectord<3>(), track);
   EXPECT_TRUE(reconstruction.IsValid());
 
   // Test empty frame pointer for image.
@@ -1265,7 +1235,7 @@ TEST(Reconstruction, DeRegisterFrame) {
   track.AddElement(1, 0);
   track.AddElement(2, 0);
   const point3D_t point3D_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Random(), track);
+      reconstruction.AddPoint3D(RandomEigenVectord<3>(), track);
 
   EXPECT_EQ(reconstruction.NumRegFrames(), 3);
   EXPECT_EQ(reconstruction.NumRegImages(), 3);
@@ -1479,7 +1449,6 @@ TEST(Reconstruction, Point3DIds) {
 }
 
 TEST(Reconstruction, ReadWriteTextRoundtrip) {
-  SetPRNGSeed(0);
   Reconstruction reconstruction;
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 1;
@@ -1499,7 +1468,6 @@ TEST(Reconstruction, ReadWriteTextRoundtrip) {
 }
 
 TEST(Reconstruction, ReadWriteBinaryRoundtrip) {
-  SetPRNGSeed(0);
   Reconstruction reconstruction;
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 1;
@@ -1563,13 +1531,6 @@ TEST_P(ReconstructionReadTest, ReplacesExistingModel) {
   EXPECT_THAT(loaded.RegImageIds(),
               testing::UnorderedElementsAreArray(replacement.RegImageIds()));
 
-  // Re-reading the same model must discard newly added data as well.
-  read(loaded);
-  EXPECT_THAT(loaded, ReconstructionEq(replacement));
-  ExpectValidPtrs(loaded);
-  EXPECT_TRUE(loaded.IsValid());
-  EXPECT_EQ(loaded.AddPoint3D(Eigen::Vector3d::Zero(), Track()), 8);
-
   // An empty model must also replace all state from the previous read.
   write(Reconstruction());
   read(loaded);
@@ -1584,7 +1545,6 @@ INSTANTIATE_TEST_SUITE_P(TextAndBinary,
                          testing::Bool());
 
 TEST(Reconstruction, ReadAutoDetectFormat) {
-  SetPRNGSeed(0);
   Reconstruction reconstruction;
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 1;

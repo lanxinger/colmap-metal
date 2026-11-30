@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include <gtest/gtest.h>
 
@@ -38,11 +11,14 @@
 #include "colmap/feature/sift.h"
 #include "colmap/feature/utils.h"
 #include "colmap/geometry/essential_matrix.h"
+#include "colmap/math/math.h"
 #include "colmap/math/random.h"
 #include "colmap/util/opengl_utils.h"
 #include "colmap/util/testing.h"
 #if defined(COLMAP_METAL_ENABLED)
 #include "thirdparty/SiftMetal/SiftMetal.h"
+#elif defined(COLMAP_CUDA_ENABLED) || defined(COLMAP_HIP_ENABLED)
+#include "colmap/util/cuda.h"
 #endif
 
 #include <algorithm>
@@ -141,9 +117,18 @@ TwoViewGeometry CreatePlanarTwoViewGeometry() {
 }
 
 void RunGpuTest(const std::function<void()>& test_body) {
-#if defined(COLMAP_METAL_ENABLED) || defined(COLMAP_CUDA_ENABLED)
+#if defined(COLMAP_METAL_ENABLED)
   test_body();
-#elif defined(COLMAP_GPU_ENABLED) && defined(COLMAP_GUI_ENABLED)
+#elif !defined(COLMAP_GPU_ENABLED)
+  GTEST_SKIP() << "Requires OpenGL, CUDA, HIP or Metal support";
+#else
+#if defined(COLMAP_CUDA_ENABLED) || defined(COLMAP_HIP_ENABLED)
+  // The compute backend unconditionally requires a device when compiled in,
+  // so skip rather than fail on hardware-less machines.
+  if (GetNumCudaDevices() == 0) {
+    GTEST_SKIP() << "No CUDA or HIP devices available";
+  }
+#endif
   char app_name[] = "Test";
   int argc = 1;
   char* argv[] = {app_name};
@@ -162,10 +147,8 @@ void RunGpuTest(const std::function<void()>& test_body) {
   };
 
   TestThread thread;
-  thread.body = std::move(test_body);
+  thread.body = test_body;
   RunThreadWithOpenGLContext(&thread);
-#else
-  GTEST_SKIP() << "No supported GPU backend is enabled for this test build.";
 #endif
 }
 
@@ -636,8 +619,8 @@ TEST(CreateSiftGPUMatcherOpenGL, Nominal) {
   });
 }
 
-TEST(CreateSiftGPUMatcherCUDA, Nominal) {
-#if defined(COLMAP_CUDA_ENABLED)
+TEST(CreateSiftGPUMatcherCompute, Nominal) {
+#if defined(COLMAP_CUDA_ENABLED) || defined(COLMAP_HIP_ENABLED)
   FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
   options.use_gpu = true;
   options.gpu_index = "0";
@@ -1149,9 +1132,9 @@ void TestGuidedMatchingSpherical(
   const FeatureMatcher::Image image1 = {
       /*image_id=*/1,
       /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point11),
-          FeatureKeypointFromImagePoint(img_point12)}),
+      std::make_shared<FeatureKeypoints>(
+          std::vector<FeatureKeypoint>{{img_point11.x(), img_point11.y()},
+                                       {img_point12.x(), img_point12.y()}}),
       std::make_shared<FeatureDescriptors>(CreateRandomFeatureDescriptors(2))};
   const FeatureMatcher::Image image2 = {
       /*image_id=*/2,
@@ -1356,348 +1339,6 @@ void TestGuidedMatchingUnprojectableKeypoints(
   EXPECT_EQ(two_view_geometry.inlier_matches[0].point2D_idx2, 0);
 }
 
-// A spherical planar/panoramic model is stored as a ray homography. Besides
-// exercising that representation, the first correspondence crosses the
-// equirectangular seam and is only an inlier after horizontal wrapping.
-void TestGuidedMatchingSphericalHomography(
-    const std::function<std::unique_ptr<FeatureMatcher>(
-        const std::vector<FeatureMatcher::Image>&)>& matcher_factory) {
-  constexpr double kWidth = 512.0;
-  const Camera camera = Camera::CreateFromModelId(
-      1, CameraModelId::kEquirectangular, /*focal_length=*/0, kWidth, 256);
-  const Eigen::Matrix3d H_ray =
-      Eigen::AngleAxisd(2.0 * M_PI * 16.0 / kWidth, Eigen::Vector3d::UnitY())
-          .toRotationMatrix();
-
-  const Eigen::Vector2d img_point11(500.0, 128.0);
-  const Eigen::Vector2d img_point12(100.0, 96.0);
-  auto transfer = [&](const Eigen::Vector2d& image_point) {
-    return camera.ImgFromCam(H_ray * camera.CamRayFromImg(image_point).value())
-        .value();
-  };
-  const Eigen::Vector2d img_point22 = transfer(img_point11);
-  const Eigen::Vector2d img_point21 = transfer(img_point12);
-  EXPECT_NEAR(img_point22.x(), 4.0, 1e-10);
-  EXPECT_NEAR(img_point21.x(), 116.0, 1e-10);
-
-  const FeatureMatcher::Image image1 = {
-      /*image_id=*/1,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point11),
-          FeatureKeypointFromImagePoint(img_point12)}),
-      std::make_shared<FeatureDescriptors>(CreateRandomFeatureDescriptors(2))};
-  const FeatureMatcher::Image image2 = {
-      /*image_id=*/2,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point21),
-          FeatureKeypointFromImagePoint(
-              Eigen::Vector2d(kWidth - 1.0, img_point22.y()))}),
-      std::make_shared<FeatureDescriptors>(
-          CreateReversedDescriptors(*image1.descriptors))};
-  const FeatureMatcher::Image image3 = {
-      /*image_id=*/3,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point21),
-          FeatureKeypointFromImagePoint(
-              Eigen::Vector2d(256.0, img_point22.y()))}),
-      image2.descriptors};
-
-  auto matcher = matcher_factory({image1, image2, image3});
-
-  TwoViewGeometry two_view_geometry;
-  two_view_geometry.config = TwoViewGeometry::PANORAMIC;
-  two_view_geometry.H = H_ray;
-  two_view_geometry.H_estimation_space =
-      TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY;
-  // Presence of E is part of the spherical estimator's producer signature,
-  // even when the homography wins because translation is unobservable.
-  two_view_geometry.E = Eigen::Matrix3d::Zero();
-  two_view_geometry.inlier_matches = {{0, 1}, {1, 0}};
-
-  matcher->MatchGuided(/*max_error=*/6.0, image1, image2, &two_view_geometry);
-  ExpectReversedInlierMatches(two_view_geometry);
-
-  matcher->MatchGuided(/*max_error=*/6.0, image1, image3, &two_view_geometry);
-  ASSERT_EQ(two_view_geometry.inlier_matches.size(), 1);
-  EXPECT_EQ(two_view_geometry.inlier_matches[0].point2D_idx1, 1);
-  EXPECT_EQ(two_view_geometry.inlier_matches[0].point2D_idx2, 0);
-}
-
-// Calibrated distorted pairs estimate H on rays and store K2 H K1^-1 in the
-// virtual pinhole frame. Raw distorted pixels do not obey that stored matrix,
-// so guided matching must recover H_ray and project through both camera models.
-void TestGuidedMatchingRayHomography(
-    const CameraModelId camera_model_id,
-    const std::function<std::unique_ptr<FeatureMatcher>(
-        const std::vector<FeatureMatcher::Image>&)>& matcher_factory) {
-  Camera camera1 =
-      Camera::CreateFromModelId(1, camera_model_id, 100.0, 200, 200);
-  Camera camera2 =
-      Camera::CreateFromModelId(2, camera_model_id, 120.0, 240, 200);
-  if (camera_model_id == CameraModelId::kOpenCV) {
-    camera1.params[4] = -0.5;
-    camera1.params[5] = 0.5;
-    camera1.params[6] = -0.5;
-    camera2.params[4] = 0.3;
-    camera2.params[5] = -0.1;
-    camera2.params[6] = 0.08;
-    camera2.params[7] = -0.04;
-  }
-  camera1.has_prior_focal_length = true;
-  camera2.has_prior_focal_length = true;
-
-  Eigen::Matrix3d H_ray = Eigen::Matrix3d::Identity();
-  H_ray(0, 2) = 0.2;
-  const Eigen::Vector3d ray1(-0.5, 0.1, 1.0);
-  const Eigen::Vector3d ray2(0.4, -0.1, 1.0);
-  const Eigen::Vector2d img_point11 = camera1.ImgFromCam(ray1).value();
-  const Eigen::Vector2d img_point12 = camera1.ImgFromCam(ray2).value();
-  const Eigen::Vector2d img_point22 = camera2.ImgFromCam(H_ray * ray1).value();
-  const Eigen::Vector2d img_point21 = camera2.ImgFromCam(H_ray * ray2).value();
-  const Eigen::Matrix3d H_stored = camera2.CalibrationMatrix() * H_ray *
-                                   camera1.CalibrationMatrix().inverse();
-
-  // This is deliberately not a raw-pixel homography: direct application is
-  // far outside the matching threshold and would reject the true pairs.
-  EXPECT_GT(((H_stored * img_point11.homogeneous()).hnormalized() - img_point22)
-                .norm(),
-            1.0);
-  EXPECT_GT(((H_stored * img_point12.homogeneous()).hnormalized() - img_point21)
-                .norm(),
-            1.0);
-  // The seed mask below deliberately comes from another model: neither H
-  // interpretation supports its diagonal pairs at the matching threshold. The
-  // former support classifier therefore tied at zero and chose raw pixels.
-  EXPECT_GT((img_point22 - img_point21).norm(), 1.0);
-  EXPECT_GT(((H_stored * img_point11.homogeneous()).hnormalized() - img_point21)
-                .norm(),
-            1.0);
-  EXPECT_GT(((H_stored * img_point12.homogeneous()).hnormalized() - img_point22)
-                .norm(),
-            1.0);
-
-  const FeatureMatcher::Image image1 = {
-      /*image_id=*/1,
-      /*camera=*/&camera1,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point11),
-          FeatureKeypointFromImagePoint(img_point12)}),
-      std::make_shared<FeatureDescriptors>(CreateRandomFeatureDescriptors(2))};
-  const FeatureMatcher::Image image2 = {
-      /*image_id=*/2,
-      /*camera=*/&camera2,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point21),
-          FeatureKeypointFromImagePoint(img_point22)}),
-      std::make_shared<FeatureDescriptors>(
-          CreateReversedDescriptors(*image1.descriptors))};
-  Eigen::Vector3d decoy_ray = H_ray * ray1;
-  decoy_ray.y() += 0.5;
-  const Eigen::Vector2d img_point_decoy = camera2.ImgFromCam(decoy_ray).value();
-  const FeatureMatcher::Image image3 = {
-      /*image_id=*/3,
-      /*camera=*/&camera2,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point21),
-          FeatureKeypointFromImagePoint(img_point_decoy)}),
-      image2.descriptors};
-
-  auto matcher = matcher_factory({image1, image2, image3});
-
-  TwoViewGeometry two_view_geometry;
-  two_view_geometry.config = TwoViewGeometry::PLANAR_OR_PANORAMIC;
-  two_view_geometry.H = H_stored;
-  two_view_geometry.H_estimation_space =
-      TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY;
-  // A planar/panoramic classification may retain a larger E/F inlier mask.
-  // These deliberately non-H seed matches exercise that mixed-support case:
-  // explicit provenance, rather than the seed composition, must select H_ray.
-  two_view_geometry.E = Eigen::Matrix3d::Zero();
-  two_view_geometry.F = Eigen::Matrix3d::Zero();
-  two_view_geometry.inlier_matches = {{0, 0}, {1, 1}};
-
-  matcher->MatchGuided(/*max_error=*/1.0, image1, image2, &two_view_geometry);
-  ExpectReversedInlierMatches(two_view_geometry);
-
-  matcher->MatchGuided(/*max_error=*/1.0, image1, image3, &two_view_geometry);
-  ASSERT_EQ(two_view_geometry.inlier_matches.size(), 1);
-  EXPECT_EQ(two_view_geometry.inlier_matches[0].point2D_idx1, 1);
-  EXPECT_EQ(two_view_geometry.inlier_matches[0].point2D_idx2, 0);
-}
-
-// A force-H/legacy homography remains defined on raw pixels even when the
-// camera is distorted and its record also carries E+F. Verified seed inliers
-// must keep it on the existing pixel-H path rather than reinterpret it as
-// H_ray.
-void TestGuidedMatchingDistortedPixelHomography(
-    const std::function<std::unique_ptr<FeatureMatcher>(
-        const std::vector<FeatureMatcher::Image>&)>& matcher_factory) {
-  Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kOpenCV, 100.0, 200, 200);
-  camera.params[4] = -0.5;
-  camera.params[5] = 0.5;
-  camera.params[6] = -0.5;
-  camera.has_prior_focal_length = true;
-
-  Eigen::Matrix3d H_pixel = Eigen::Matrix3d::Identity();
-  H_pixel(0, 2) = 20.0;
-  const Eigen::Vector2d img_point11 =
-      camera.ImgFromCam({-0.5, 0.1, 1.0}).value();
-  const Eigen::Vector2d img_point12 =
-      camera.ImgFromCam({0.4, -0.1, 1.0}).value();
-  const Eigen::Vector2d img_point22 =
-      (H_pixel * img_point11.homogeneous()).hnormalized();
-  const Eigen::Vector2d img_point21 =
-      (H_pixel * img_point12.homogeneous()).hnormalized();
-
-  const Eigen::Matrix3d misinterpreted_H_ray =
-      camera.CalibrationMatrix().inverse() * H_pixel *
-      camera.CalibrationMatrix();
-  EXPECT_GT((camera
-                 .ImgFromCam(misinterpreted_H_ray *
-                             camera.CamRayFromImg(img_point11).value())
-                 .value() -
-             img_point22)
-                .norm(),
-            1.0);
-  EXPECT_GT((camera
-                 .ImgFromCam(misinterpreted_H_ray *
-                             camera.CamRayFromImg(img_point12).value())
-                 .value() -
-             img_point21)
-                .norm(),
-            1.0);
-
-  const FeatureMatcher::Image image1 = {
-      /*image_id=*/1,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point11),
-          FeatureKeypointFromImagePoint(img_point12)}),
-      std::make_shared<FeatureDescriptors>(CreateRandomFeatureDescriptors(2))};
-  const FeatureMatcher::Image image2 = {
-      /*image_id=*/2,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point21),
-          FeatureKeypointFromImagePoint(img_point22)}),
-      std::make_shared<FeatureDescriptors>(
-          CreateReversedDescriptors(*image1.descriptors))};
-  const FeatureMatcher::Image image3 = {
-      /*image_id=*/3,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(std::vector<FeatureKeypoint>{
-          FeatureKeypointFromImagePoint(img_point21),
-          FeatureKeypointFromImagePoint(img_point22 + Eigen::Vector2d(0, 20))}),
-      image2.descriptors};
-
-  auto matcher = matcher_factory({image1, image2, image3});
-  TwoViewGeometry two_view_geometry;
-  two_view_geometry.config = TwoViewGeometry::PLANAR;
-  two_view_geometry.H = H_pixel;
-  two_view_geometry.H_estimation_space =
-      TwoViewGeometry::HomographyEstimationSpace::PIXEL;
-  // Explicit pixel provenance must retain the raw-H path even when all three
-  // matrices are present.
-  two_view_geometry.E = Eigen::Matrix3d::Zero();
-  two_view_geometry.F = Eigen::Matrix3d::Zero();
-  two_view_geometry.inlier_matches = {{0, 1}, {1, 0}};
-
-  TwoViewGeometry misrouted_geometry = two_view_geometry;
-  misrouted_geometry.H_estimation_space =
-      TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY;
-  misrouted_geometry.inlier_matches.clear();
-  matcher->MatchGuided(
-      /*max_error=*/0.5, image1, image2, &misrouted_geometry);
-  EXPECT_TRUE(misrouted_geometry.inlier_matches.empty());
-
-  TwoViewGeometry unknown_geometry = two_view_geometry;
-  unknown_geometry.H_estimation_space =
-      TwoViewGeometry::HomographyEstimationSpace::UNKNOWN;
-  unknown_geometry.inlier_matches.clear();
-  matcher->MatchGuided(/*max_error=*/0.5, image1, image2, &unknown_geometry);
-  ExpectReversedInlierMatches(unknown_geometry);
-
-  matcher->MatchGuided(/*max_error=*/0.5, image1, image2, &two_view_geometry);
-  ExpectReversedInlierMatches(two_view_geometry);
-
-  matcher->MatchGuided(/*max_error=*/0.5, image1, image3, &two_view_geometry);
-  ASSERT_EQ(two_view_geometry.inlier_matches.size(), 1);
-  EXPECT_EQ(two_view_geometry.inlier_matches[0].point2D_idx1, 1);
-  EXPECT_EQ(two_view_geometry.inlier_matches[0].point2D_idx2, 0);
-}
-
-// Geometrically rejected candidates historically contribute the maximum SIFT
-// distance to the ratio test. Keep that sentinel in the streaming ray-H path:
-// with one weak valid candidate and one rejected perfect descriptor, the weak
-// candidate must fail the ratio test rather than be compared against infinity.
-TEST(MatchGuidedSiftFeaturesCPU, RayHomographyPreservesRatioSentinel) {
-  Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kOpenCV, 100.0, 200, 200);
-  camera.params[4] = -0.5;
-  camera.params[5] = 0.5;
-  camera.params[6] = -0.5;
-  camera.has_prior_focal_length = true;
-
-  Eigen::Matrix3d H_ray = Eigen::Matrix3d::Identity();
-  H_ray(0, 2) = 0.2;
-  const Eigen::Vector2d point1 =
-      camera.ImgFromCam(Eigen::Vector3d(-0.5, 0.1, 1.0)).value();
-  const Eigen::Vector2d point2 =
-      camera.ImgFromCam(H_ray * Eigen::Vector3d(-0.5, 0.1, 1.0)).value();
-  const Eigen::Vector2d decoy = point2 + Eigen::Vector2d(0, 20);
-  const Eigen::Matrix3d H_stored =
-      camera.CalibrationMatrix() * H_ray * camera.CalibrationMatrix().inverse();
-  EXPECT_GT(((H_stored * point1.homogeneous()).hnormalized() - point2).norm(),
-            0.5);
-
-  FeatureDescriptorsData descriptors1_data =
-      FeatureDescriptorsData::Zero(1, 128);
-  FeatureDescriptorsData descriptors2_data =
-      FeatureDescriptorsData::Zero(2, 128);
-  descriptors2_data(0, 0) = 255;
-  descriptors2_data(0, 1) = 255;
-  descriptors2_data(0, 2) = 255;
-  const FeatureMatcher::Image image1 = {
-      /*image_id=*/1,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(
-          std::vector<FeatureKeypoint>{FeatureKeypointFromImagePoint(point1)}),
-      std::make_shared<FeatureDescriptors>(FeatureExtractorType::SIFT,
-                                           std::move(descriptors1_data))};
-  const FeatureMatcher::Image image2 = {
-      /*image_id=*/2,
-      /*camera=*/&camera,
-      std::make_shared<FeatureKeypoints>(
-          std::vector<FeatureKeypoint>{FeatureKeypointFromImagePoint(point2),
-                                       FeatureKeypointFromImagePoint(decoy)}),
-      std::make_shared<FeatureDescriptors>(FeatureExtractorType::SIFT,
-                                           std::move(descriptors2_data))};
-
-  FeatureDescriptorIndexCacheHelper index_cache_helper({image1, image2});
-  FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-  options.use_gpu = false;
-  options.sift->cpu_descriptor_index_cache = &index_cache_helper.index_cache;
-  options.sift->cross_check = false;
-  options.sift->max_ratio = 0.8;
-  options.sift->max_distance = 0.9;
-  auto matcher = THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(options));
-
-  TwoViewGeometry geometry;
-  geometry.config = TwoViewGeometry::PLANAR_OR_PANORAMIC;
-  geometry.E = Eigen::Matrix3d::Zero();
-  geometry.F = Eigen::Matrix3d::Zero();
-  geometry.H = H_stored;
-  geometry.H_estimation_space =
-      TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY;
-  geometry.inlier_matches = {{0, 0}};
-  matcher->MatchGuided(/*max_error=*/0.5, image1, image2, &geometry);
-  EXPECT_TRUE(geometry.inlier_matches.empty());
-}
-
 TEST(MatchGuidedSiftFeaturesCPU, EssentialMatrix) {
   std::unique_ptr<FeatureDescriptorIndexCacheHelper> index_cache_helper;
   TestGuidedMatchingWithCameraDistortion(
@@ -1715,64 +1356,6 @@ TEST(MatchGuidedSiftFeaturesCPU, EssentialMatrix) {
 TEST(MatchGuidedSiftFeaturesCPU, Spherical) {
   std::unique_ptr<FeatureDescriptorIndexCacheHelper> index_cache_helper;
   TestGuidedMatchingSpherical(
-      [&index_cache_helper](const std::vector<FeatureMatcher::Image>& images) {
-        index_cache_helper =
-            std::make_unique<FeatureDescriptorIndexCacheHelper>(images);
-        FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-        options.use_gpu = false;
-        options.sift->cpu_descriptor_index_cache =
-            &index_cache_helper->index_cache;
-        return CreateSiftFeatureMatcher(options);
-      });
-}
-
-TEST(MatchGuidedSiftFeaturesCPU, SphericalHomography) {
-  std::unique_ptr<FeatureDescriptorIndexCacheHelper> index_cache_helper;
-  TestGuidedMatchingSphericalHomography(
-      [&index_cache_helper](const std::vector<FeatureMatcher::Image>& images) {
-        index_cache_helper =
-            std::make_unique<FeatureDescriptorIndexCacheHelper>(images);
-        FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-        options.use_gpu = false;
-        options.sift->cpu_descriptor_index_cache =
-            &index_cache_helper->index_cache;
-        return CreateSiftFeatureMatcher(options);
-      });
-}
-
-TEST(MatchGuidedSiftFeaturesCPU, DistortedRayHomography) {
-  std::unique_ptr<FeatureDescriptorIndexCacheHelper> index_cache_helper;
-  TestGuidedMatchingRayHomography(
-      CameraModelId::kOpenCV,
-      [&index_cache_helper](const std::vector<FeatureMatcher::Image>& images) {
-        index_cache_helper =
-            std::make_unique<FeatureDescriptorIndexCacheHelper>(images);
-        FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-        options.use_gpu = false;
-        options.sift->cpu_descriptor_index_cache =
-            &index_cache_helper->index_cache;
-        return CreateSiftFeatureMatcher(options);
-      });
-}
-
-TEST(MatchGuidedSiftFeaturesCPU, ZeroDistortionFisheyeRayHomography) {
-  std::unique_ptr<FeatureDescriptorIndexCacheHelper> index_cache_helper;
-  TestGuidedMatchingRayHomography(
-      CameraModelId::kOpenCVFisheye,
-      [&index_cache_helper](const std::vector<FeatureMatcher::Image>& images) {
-        index_cache_helper =
-            std::make_unique<FeatureDescriptorIndexCacheHelper>(images);
-        FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-        options.use_gpu = false;
-        options.sift->cpu_descriptor_index_cache =
-            &index_cache_helper->index_cache;
-        return CreateSiftFeatureMatcher(options);
-      });
-}
-
-TEST(MatchGuidedSiftFeaturesCPU, DistortedPixelHomography) {
-  std::unique_ptr<FeatureDescriptorIndexCacheHelper> index_cache_helper;
-  TestGuidedMatchingDistortedPixelHomography(
       [&index_cache_helper](const std::vector<FeatureMatcher::Image>& images) {
         index_cache_helper =
             std::make_unique<FeatureDescriptorIndexCacheHelper>(images);
@@ -2352,56 +1935,6 @@ TEST(MatchGuidedSiftFeaturesGPU, Spherical) {
   });
 }
 
-TEST(MatchGuidedSiftFeaturesGPU, SphericalHomography) {
-  RunGpuTest([] {
-    TestGuidedMatchingSphericalHomography(
-        [](const std::vector<FeatureMatcher::Image>& images) {
-          FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-          options.use_gpu = true;
-          options.max_num_matches = 1000;
-          return THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(options));
-        });
-  });
-}
-
-TEST(MatchGuidedSiftFeaturesGPU, DistortedRayHomography) {
-  RunGpuTest([] {
-    TestGuidedMatchingRayHomography(
-        CameraModelId::kOpenCV,
-        [](const std::vector<FeatureMatcher::Image>& images) {
-          FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-          options.use_gpu = true;
-          options.max_num_matches = 1000;
-          return THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(options));
-        });
-  });
-}
-
-TEST(MatchGuidedSiftFeaturesGPU, ZeroDistortionFisheyeRayHomography) {
-  RunGpuTest([] {
-    TestGuidedMatchingRayHomography(
-        CameraModelId::kOpenCVFisheye,
-        [](const std::vector<FeatureMatcher::Image>& images) {
-          FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-          options.use_gpu = true;
-          options.max_num_matches = 1000;
-          return THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(options));
-        });
-  });
-}
-
-TEST(MatchGuidedSiftFeaturesGPU, DistortedPixelHomography) {
-  RunGpuTest([] {
-    TestGuidedMatchingDistortedPixelHomography(
-        [](const std::vector<FeatureMatcher::Image>& images) {
-          FeatureMatchingOptions options(FeatureMatcherType::SIFT_BRUTEFORCE);
-          options.use_gpu = true;
-          options.max_num_matches = 1000;
-          return THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(options));
-        });
-  });
-}
-
 TEST(MatchGuidedSiftFeaturesGPU, SphericalMixedHemispheres) {
   RunGpuTest([] {
     TestGuidedMatchingSphericalMixedHemispheres(
@@ -2466,7 +1999,6 @@ TEST(MatchGuidedSiftFeaturesGPU, RefreshesInPlaceCameraMutation) {
     EXPECT_TRUE(geometry.inlier_matches.empty());
   });
 }
-
 // The GPU tangent Sampson kernel must reproduce the CPU reference
 // implementation on the same input. This is the check that distinguishes a
 // genuine kernel bug from a plumbing bug, since the CPU path is independently

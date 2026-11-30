@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/controllers/global_pipeline.h"
 
@@ -53,7 +26,7 @@ bool HasInsufficientPriorFocalLengths(const DatabaseCache& database_cache) {
   }
   const size_t num_with_prior =
       std::count_if(cameras.begin(), cameras.end(), [](const auto& camera) {
-        return camera.second.has_prior_focal_length;
+        return camera.second.HasPriorFocalLength();
       });
   return num_with_prior < kMinPriorFocalLengthRatio * cameras.size();
 }
@@ -167,12 +140,13 @@ GlobalPipeline::GlobalPipeline(
 std::optional<std::shared_ptr<Reconstruction>>
 GlobalPipeline::ReconstructSingleComponent(
     const std::shared_ptr<const DatabaseCache>& database_cache,
-    const GlobalMapperOptions& mapper_options) {
+    const GlobalMapperOptions& mapper_options,
+    const PoseGraph* pose_graph) {
   auto reconstruction =
       reconstruction_manager_->Get(reconstruction_manager_->Add());
 
   GlobalMapper global_mapper(database_cache);
-  global_mapper.BeginReconstruction(reconstruction);
+  global_mapper.BeginReconstruction(reconstruction, pose_graph);
 
   Timer run_timer;
   run_timer.Start();
@@ -221,6 +195,10 @@ void GlobalPipeline::Run() {
     if (!reconstruction.has_value()) {
       reconstruction_manager_->Delete(reconstruction_manager_->Size() - 1);
       ++stats.num_failed;
+    } else if (static_cast<int>((*reconstruction)->NumRegFrames()) <
+               options_.min_model_size) {
+      reconstruction_manager_->Delete(reconstruction_manager_->Size() - 1);
+      ++stats.num_too_small;
     }
   }
 
@@ -255,13 +233,10 @@ void GlobalPipeline::Run() {
 
   LOG(INFO) << "Kept "
             << reconstruction_manager_->Size() - first_reconstruction_idx
-            << " reconstruction(s) and failed to reconstruct "
+            << " reconstruction(s), discarded " << stats.num_too_small
+            << " with fewer than " << options_.min_model_size
+            << " registered frames, and failed to reconstruct "
             << stats.num_failed;
-  if (options_.multiple_models) {
-    LOG(INFO) << "Discarded " << stats.num_too_small << " component(s) with "
-              << "fewer than " << options_.min_model_size
-              << " registered frames";
-  }
 
   if (has_insufficient_prior_focal_lengths) {
     // Intentionally logging this warning before and after the reconstruction
@@ -284,6 +259,8 @@ GlobalPipeline::ReconstructionStats GlobalPipeline::ReconstructMultiComponents(
     LOG(ERROR) << "Cannot continue with empty pose graph";
     return stats;
   }
+  MaybeEstimatePoseGraphRotationCovariances(
+      mapper_options.RotationAveraging(), *database_cache_, pose_graph);
 
   // Decompose the view graph once after rotation filtering. The full mapper is
   // then run at most once per resulting component; any additional fragments
@@ -328,8 +305,12 @@ GlobalPipeline::ReconstructionStats GlobalPipeline::ReconstructMultiComponents(
     const std::shared_ptr<DatabaseCache> component_cache =
         DatabaseCache::CreateFromCache(*database_cache_, cache_options);
 
+    // Reuse the edges of the full pose graph, e.g., with their estimated
+    // rotation covariances, between the images of the component cache, which
+    // also includes all other images of their frames.
     const std::optional<std::shared_ptr<Reconstruction>> reconstruction =
-        ReconstructSingleComponent(component_cache, mapper_options);
+        ReconstructSingleComponent(
+            component_cache, mapper_options, &pose_graph);
     if (!reconstruction.has_value()) {
       reconstruction_manager_->Delete(reconstruction_manager_->Size() - 1);
       ++stats.num_failed;

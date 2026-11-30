@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/reconstruction.h"
 
@@ -420,6 +393,9 @@ void Reconstruction::AddRig(class Rig rig) {
   THROW_CHECK(rigs_.emplace(rig_id, std::move(rig)).second);
 }
 
+// Taken by value and moved into cameras_; clang-tidy does not recognize the
+// move through the variadic emplace of boost::unordered.
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
 void Reconstruction::AddCamera(struct Camera camera) {
   const camera_t camera_id = camera.camera_id;
   THROW_CHECK(camera.VerifyParams());
@@ -528,25 +504,30 @@ void Reconstruction::AddImageWithTrivialFrame(class Image image,
 
 void Reconstruction::AddPoint3D(const point3D_t point3D_id,
                                 struct Point3D point3D) {
-  max_point3D_id_ = std::max(max_point3D_id_, point3D_id);
-
+  THROW_CHECK_NE(point3D_id, kInvalidPoint3DId);
+  // Validate the whole track before publishing any reverse image association.
   for (const auto& track_el : point3D.track.Elements()) {
-    class Image& image = Image(track_el.image_id);
-    const Point2D& point2D = image.Point2D(track_el.point2D_idx);
+    const Point2D& point2D =
+        Image(track_el.image_id).Point2D(track_el.point2D_idx);
     if (point2D.HasPoint3D()) {
       THROW_CHECK_EQ(point2D.point3D_id, point3D_id);
-    } else {
-      image.SetPoint3DForPoint2D(track_el.point2D_idx, point3D_id);
     }
+  }
+
+  const auto [it, inserted] = points3D_.emplace(point3D_id, std::move(point3D));
+  THROW_CHECK(inserted);
+  for (const auto& track_el : it->second.track.Elements()) {
+    class Image& image = Image(track_el.image_id);
+    image.SetPoint3DForPoint2D(track_el.point2D_idx, point3D_id);
     THROW_CHECK_LE(image.NumPoints3D(), image.NumPoints2D());
   }
-  THROW_CHECK(points3D_.emplace(point3D_id, std::move(point3D)).second);
+  max_point3D_id_ = std::max(max_point3D_id_, point3D_id);
 }
 
 point3D_t Reconstruction::AddPoint3D(const Eigen::Vector3d& xyz,
                                      Track track,
                                      const Eigen::Vector3ub& color) {
-  const point3D_t point3D_id = ++max_point3D_id_;
+  const point3D_t point3D_id = max_point3D_id_ + 1;
   struct Point3D point3D;
   point3D.xyz = xyz;
   point3D.track = std::move(track);
@@ -560,11 +541,11 @@ void Reconstruction::AddObservation(const point3D_t point3D_id,
   class Image& image = Image(track_el.image_id);
   THROW_CHECK(!image.Point2D(track_el.point2D_idx).HasPoint3D());
 
-  image.SetPoint3DForPoint2D(track_el.point2D_idx, point3D_id);
-  THROW_CHECK_LE(image.NumPoints3D(), image.NumPoints2D());
-
   struct Point3D& point3D = Point3D(point3D_id);
   point3D.track.AddElement(track_el);
+
+  image.SetPoint3DForPoint2D(track_el.point2D_idx, point3D_id);
+  THROW_CHECK_LE(image.NumPoints3D(), image.NumPoints2D());
 }
 
 point3D_t Reconstruction::MergePoints3D(const point3D_t point3D_id1,

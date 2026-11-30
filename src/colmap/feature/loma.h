@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
@@ -46,8 +19,8 @@ struct LomaExtractionOptions {
   // min_score = 0.0.
   double min_score = 0.0;
 
-  // Prefer bf16 for LOMA_B when supported; otherwise use fp32. No-op for
-  // LOMA_B128.
+  // Use bf16 for LOMA_B on CUDA GPUs with compute capability 8.0 or newer;
+  // otherwise use fp32. No-op for LOMA_B128.
   bool use_bf16 = false;
 
   // Use a fast bilinear resample instead of the filtered resize for the
@@ -73,6 +46,17 @@ struct LomaExtractionOptions {
 std::unique_ptr<FeatureExtractor> CreateLomaFeatureExtractor(
     const FeatureExtractionOptions& options);
 
+// Named functions instead of lambdas for default member initializers: MSVC
+// can give lambdas from different translation units the same name.
+inline BruteForceONNXMatchingOptions DefaultLomaBruteForceMatchingOptions() {
+  BruteForceONNXMatchingOptions options;
+  options.min_cossim = 0.85;
+  options.max_ratio = 1.0;
+  options.cross_check = true;
+  options.model_path = kDefaultBruteForceONNXMatcherUri;
+  return options;
+}
+
 struct LomaMatchingOptions {
   // Per-variant fp32 and bf16 model paths.
   struct Variant {
@@ -83,7 +67,8 @@ struct LomaMatchingOptions {
   // Matching filter, matches LG
   double min_score = 0.1;
 
-  // Prefer bf16 when supported; otherwise use fp32.
+  // Use bf16 on CUDA GPUs with compute capability 8.0 or newer; otherwise use
+  // fp32.
   bool use_bf16 = false;
 
   // One entry per FeatureMatcherType::LOMA_* dedicated-matcher variant.
@@ -95,14 +80,8 @@ struct LomaMatchingOptions {
 
   // Brute-force matching options (reuses the generic ONNX matcher, which
   // is descriptor-dimension agnostic).
-  BruteForceONNXMatchingOptions brute_force = []() {
-    BruteForceONNXMatchingOptions options;
-    options.min_cossim = 0.85;
-    options.max_ratio = 1.0;
-    options.cross_check = true;
-    options.model_path = kDefaultBruteForceONNXMatcherUri;
-    return options;
-  }();
+  BruteForceONNXMatchingOptions brute_force =
+      DefaultLomaBruteForceMatchingOptions();
 
   bool Check() const;
 };

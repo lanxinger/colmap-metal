@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/feature/sift.h"
 
@@ -98,7 +71,7 @@ bool SiftMatchingOptions::Check() const {
 
 namespace {
 
-#if defined(COLMAP_GPU_ENABLED)
+#if defined(COLMAP_METAL_ENABLED)
 uint64_t HashBytes(uint64_t hash, const void* data, size_t num_bytes) {
   constexpr uint64_t kFnvPrime = 1099511628211ULL;
   const auto* bytes = static_cast<const uint8_t*>(data);
@@ -113,17 +86,6 @@ template <typename T>
 uint64_t HashValue(uint64_t hash, const T& value) {
   return HashBytes(hash, &value, sizeof(value));
 }
-
-#if !defined(COLMAP_METAL_ENABLED)
-uint64_t HashFeatureDescriptors(const FeatureDescriptors& descriptors) {
-  uint64_t hash = 14695981039346656037ULL;
-  hash = HashValue(hash, descriptors.data.rows());
-  hash = HashValue(hash, descriptors.data.cols());
-  return HashBytes(hash,
-                   descriptors.data.data(),
-                   static_cast<size_t>(descriptors.data.size()));
-}
-#endif  // COLMAP_METAL_ENABLED
 
 uint64_t HashFeatureKeypoints(const FeatureKeypoints& keypoints) {
   static_assert(std::is_trivially_copyable_v<FeatureKeypoint>);
@@ -142,7 +104,7 @@ uint64_t HashCameraForNormalization(const Camera& camera) {
   return HashBytes(
       hash, camera.params.data(), camera.params.size() * sizeof(double));
 }
-#endif  // COLMAP_GPU_ENABLED
+#endif  // COLMAP_METAL_ENABLED
 
 void WarnDarknessAdaptivityNotAvailable() {
   LOG(WARNING) << "Darkness adaptivity only available for GLSL SiftGPU.";
@@ -470,6 +432,7 @@ class CovariantSiftCPUFeatureExtractor : public FeatureExtractor {
 
     // Copy detected keypoints and clamp when maximum number of features
     // reached.
+    keypoints->clear();
     int prev_octave_scale_idx = std::numeric_limits<int>::max();
     for (int i = 0; i < num_features; ++i) {
       FeatureKeypoint keypoint;
@@ -630,8 +593,8 @@ class SiftGPUFeatureExtractor : public FeatureExtractor {
 
     sift_gpu_args.push_back("./sift_gpu");
 
-#if defined(COLMAP_CUDA_ENABLED)
-    // Use CUDA version by default if darkness adaptivity is disabled.
+#if defined(COLMAP_CUDA_ENABLED) || defined(COLMAP_HIP_ENABLED)
+    // Use the compute backend by default if darkness adaptivity is disabled.
     if (!options.sift->darkness_adaptivity && gpu_indices[0] < 0) {
       gpu_indices[0] = 0;
     }
@@ -640,7 +603,7 @@ class SiftGPUFeatureExtractor : public FeatureExtractor {
       sift_gpu_args.push_back("-cuda");
       sift_gpu_args.push_back(std::to_string(gpu_indices[0]));
     }
-#endif  // COLMAP_CUDA_ENABLED
+#endif  // COLMAP_CUDA_ENABLED || COLMAP_HIP_ENABLED
 
     // Darkness adaptivity (hidden feature). Significantly improves
     // distribution of features. Only available in GLSL version.
@@ -1117,9 +1080,9 @@ Eigen::RowMajorMatrixXf ComputeSiftDistanceMatrix(
     const FeatureDescriptorsData& descriptors1,
     const FeatureDescriptorsData& descriptors2,
     const std::function<bool(Eigen::Index, Eigen::Index)>& guided_filter) {
-  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim>
+  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim, Eigen::RowMajor>
       descriptors1_int = descriptors1.cast<int>();
-  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim>
+  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim, Eigen::RowMajor>
       descriptors2_int = descriptors2.cast<int>();
 
   Eigen::RowMajorMatrixXf distances(descriptors1.rows(), descriptors2.rows());
@@ -1149,180 +1112,6 @@ Eigen::RowMajorMatrixXf ComputeSiftDistanceMatrix(
   }
 
   return distances;
-}
-
-Eigen::Matrix3d RayHomographyForGuidedMatching(
-    const Eigen::Matrix3d& stored_homography,
-    const Camera& camera1,
-    const Camera& camera2) {
-  if (camera1.IsSpherical() || camera2.IsSpherical()) {
-    return stored_homography;
-  }
-  return camera2.CalibrationMatrix().inverse() * stored_homography *
-         camera1.CalibrationMatrix();
-}
-
-// Ray homographies are stored directly for spherical pairs and conjugated into
-// a virtual pinhole image for calibrated distorted pairs. Only fresh estimator
-// output carries transient provenance; database-loaded and manually constructed
-// geometries default to UNKNOWN and retain the backwards-compatible pixel path.
-bool UseRayHomographyForGuidedMatching(const TwoViewGeometry& geometry) {
-  return geometry.H_estimation_space ==
-         TwoViewGeometry::HomographyEstimationSpace::CAMERA_RAY;
-}
-
-// The CUDA/GLSL and Metal homography kernels consume raw pixel coordinates and
-// cannot project an arbitrary camera ray. Keep their fast path for ordinary
-// pixel homographies, but use this common CPU path for the rare ray-homography
-// cases so every backend has the same correct behavior without widening either
-// GPU ABI.
-void MatchGuidedSiftFeaturesWithRayHomography(
-    const double max_error,
-    const Camera& camera1,
-    const FeatureKeypoints& keypoints1,
-    const FeatureDescriptorsData& descriptors1,
-    const Camera& camera2,
-    const FeatureKeypoints& keypoints2,
-    const FeatureDescriptorsData& descriptors2,
-    const Eigen::Matrix3d& ray_homography,
-    const SiftMatchingOptions& options,
-    const int max_num_features,
-    const int max_num_matches,
-    FeatureMatches* matches) {
-  THROW_CHECK_NOTNULL(matches);
-  matches->clear();
-  THROW_CHECK_EQ(keypoints1.size(), descriptors1.rows());
-  THROW_CHECK_EQ(keypoints2.size(), descriptors2.rows());
-  if (max_num_features <= 0 || max_num_matches <= 0) {
-    return;
-  }
-  const Eigen::Index num_features1 =
-      std::min<Eigen::Index>(descriptors1.rows(), max_num_features);
-  const Eigen::Index num_features2 =
-      std::min<Eigen::Index>(descriptors2.rows(), max_num_features);
-  if (num_features1 == 0 || num_features2 == 0 || !ray_homography.allFinite()) {
-    return;
-  }
-
-  std::vector<std::optional<Eigen::Vector2d>> transferred_points1(
-      num_features1);
-  for (Eigen::Index i = 0; i < num_features1; ++i) {
-    const FeatureKeypoint& keypoint = keypoints1[i];
-    const std::optional<Eigen::Vector3d> ray =
-        camera1.CamRayFromImg(Eigen::Vector2d(keypoint.x, keypoint.y));
-    if (ray.has_value()) {
-      transferred_points1[i] = camera2.ImgFromCam(ray_homography * *ray);
-    }
-  }
-
-  const double max_residual = max_error * max_error;
-  const bool wrap_horizontal = camera2.IsSpherical();
-  const double image_width = static_cast<double>(camera2.width);
-
-  // Scan descriptor pairs once and retain only the two best candidates in each
-  // direction. Geometrically rejected pairs retain the existing maximum-
-  // descriptor-distance sentinel so custom ratio/distance settings behave
-  // exactly as in the dense path. Materializing the full distance, transpose,
-  // and index matrices costs about 16 bytes per pair (1 GiB at 8192 x 8192),
-  // while this keeps memory linear in the feature count.
-  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim>
-      descriptors1_int = descriptors1.topRows(num_features1).cast<int>();
-  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim>
-      descriptors2_int = descriptors2.topRows(num_features2).cast<int>();
-  const float initial_distance = std::numeric_limits<float>::max();
-  const float rejected_distance = static_cast<float>(kSqSiftDescriptorNorm);
-  std::vector<int> best_indices_1to2(num_features1, -1);
-  std::vector<float> best_dists_1to2(num_features1, initial_distance);
-  std::vector<float> second_best_dists_1to2(num_features1, initial_distance);
-  std::vector<int> best_indices_2to1(options.cross_check ? num_features2 : 0,
-                                     -1);
-  std::vector<float> best_dists_2to1(options.cross_check ? num_features2 : 0,
-                                     initial_distance);
-  std::vector<float> second_best_dists_2to1(
-      options.cross_check ? num_features2 : 0, initial_distance);
-
-  auto update_best = [](const int candidate_idx,
-                        const float distance,
-                        int* best_idx,
-                        float* best_distance,
-                        float* second_best_distance) {
-    if (distance < *best_distance) {
-      *best_idx = candidate_idx;
-      *second_best_distance = *best_distance;
-      *best_distance = distance;
-    } else if (distance < *second_best_distance) {
-      *second_best_distance = distance;
-    }
-  };
-
-  for (Eigen::Index i1 = 0; i1 < num_features1; ++i1) {
-    const std::optional<Eigen::Vector2d>& transferred_point =
-        transferred_points1[i1];
-    for (Eigen::Index i2 = 0; i2 < num_features2; ++i2) {
-      bool is_geometry_valid =
-          transferred_point.has_value() && transferred_point->allFinite();
-      if (is_geometry_valid) {
-        const FeatureKeypoint& keypoint2 = keypoints2[i2];
-        Eigen::Vector2d error =
-            *transferred_point - Eigen::Vector2d(keypoint2.x, keypoint2.y);
-        if (wrap_horizontal) {
-          error.x() -= image_width * std::round(error.x() / image_width);
-        }
-        is_geometry_valid = error.squaredNorm() <= max_residual;
-      }
-      const float distance =
-          is_geometry_valid ? static_cast<float>((descriptors1_int.row(i1) -
-                                                  descriptors2_int.row(i2))
-                                                     .squaredNorm())
-                            : rejected_distance;
-      update_best(static_cast<int>(i2),
-                  distance,
-                  &best_indices_1to2[i1],
-                  &best_dists_1to2[i1],
-                  &second_best_dists_1to2[i1]);
-      if (options.cross_check) {
-        update_best(static_cast<int>(i1),
-                    distance,
-                    &best_indices_2to1[i2],
-                    &best_dists_2to1[i2],
-                    &second_best_dists_2to1[i2]);
-      }
-    }
-  }
-
-  const float max_ratio = static_cast<float>(options.max_ratio);
-  const float max_distance = static_cast<float>(options.max_distance);
-  const float max_l2_dist = kSqSiftDescriptorNorm * max_distance * max_distance;
-  auto passes_thresholds =
-      [&](const size_t idx,
-          const std::vector<int>& best_indices,
-          const std::vector<float>& best_distances,
-          const std::vector<float>& second_best_distances) {
-        return best_indices[idx] != -1 && best_distances[idx] <= max_l2_dist &&
-               std::sqrt(best_distances[idx]) <
-                   max_ratio * std::sqrt(second_best_distances[idx]);
-      };
-
-  matches->reserve(static_cast<size_t>(
-      std::min<Eigen::Index>(num_features1, max_num_matches)));
-  for (size_t i1 = 0; i1 < static_cast<size_t>(num_features1); ++i1) {
-    if (!passes_thresholds(
-            i1, best_indices_1to2, best_dists_1to2, second_best_dists_1to2)) {
-      continue;
-    }
-    const int i2 = best_indices_1to2[i1];
-    if (options.cross_check &&
-        (!passes_thresholds(
-             i2, best_indices_2to1, best_dists_2to1, second_best_dists_2to1) ||
-         best_indices_2to1[i2] != static_cast<int>(i1))) {
-      continue;
-    }
-    matches->push_back(
-        FeatureMatch{static_cast<point2D_t>(i1), static_cast<point2D_t>(i2)});
-    if (matches->size() == static_cast<size_t>(max_num_matches)) {
-      break;
-    }
-  }
 }
 
 // Unit bearing vectors and their pixel Jacobians for a set of keypoints,
@@ -1363,7 +1152,6 @@ CamRaysWithJac ComputeCamRaysWithJac(const Camera& camera,
   }
   return cam_rays;
 }
-
 // Selects the epipolar model used to guide matching. The essential matrix is
 // preferred whenever the intrinsics are known, which properly handles
 // non-pinhole camera models where the fundamental matrix relationship does not
@@ -1406,18 +1194,14 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
 
     matches->clear();
 
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id1_ == kInvalidImageId ||
-         prev_image_id1_ != image1.image_id)) {
-      index1_ = options_.sift->cpu_descriptor_index_cache->Get(image1.image_id);
-      prev_image_id1_ = image1.image_id;
-    }
-
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id2_ == kInvalidImageId ||
-         prev_image_id2_ != image2.image_id)) {
-      index2_ = options_.sift->cpu_descriptor_index_cache->Get(image2.image_id);
-      prev_image_id2_ = image2.image_id;
+    std::shared_ptr<FeatureDescriptorIndex> index1;
+    std::shared_ptr<FeatureDescriptorIndex> index2;
+    if (!options_.sift->cpu_brute_force_matcher) {
+      auto get_index = [this](const Image& image) {
+        return options_.sift->cpu_descriptor_index_cache->Get(image.image_id);
+      };
+      index1 = index_cache_.GetOrCreate(image1, get_index);
+      index2 = index_cache_.GetOrCreate(image2, get_index);
     }
 
     if (image1.descriptors->data.rows() == 0 ||
@@ -1444,13 +1228,13 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
     Eigen::RowMajorMatrixXi indices_2to1;
     Eigen::RowMajorMatrixXf l2_dists_2to1;
 
-    THROW_CHECK_NOTNULL(index2_)->Search(
+    THROW_CHECK_NOTNULL(index2)->Search(
         /*num_neighbors=*/2,
         image1.descriptors->ToFloat(),
         indices_1to2,
         l2_dists_1to2);
     if (options_.sift->cross_check) {
-      THROW_CHECK_NOTNULL(index1_)->Search(
+      THROW_CHECK_NOTNULL(index1)->Search(
           /*num_neighbors=*/2,
           image2.descriptors->ToFloat(),
           indices_2to1,
@@ -1476,20 +1260,6 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
 
     two_view_geometry->inlier_matches.clear();
 
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id1_ == kInvalidImageId ||
-         prev_image_id1_ != image1.image_id)) {
-      index1_ = options_.sift->cpu_descriptor_index_cache->Get(image1.image_id);
-      prev_image_id1_ = image1.image_id;
-    }
-
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id2_ == kInvalidImageId ||
-         prev_image_id2_ != image2.image_id)) {
-      index2_ = options_.sift->cpu_descriptor_index_cache->Get(image2.image_id);
-      prev_image_id2_ = image2.image_id;
-    }
-
     const bool use_essential_matrix =
         UseEssentialMatrixForGuidedMatching(*two_view_geometry);
     const bool use_fundamental_matrix =
@@ -1501,29 +1271,20 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
          two_view_geometry->config == TwoViewGeometry::PANORAMIC ||
          two_view_geometry->config == TwoViewGeometry::PLANAR_OR_PANORAMIC) &&
         two_view_geometry->H.has_value();
+    // Normalize with the intrinsics the solver estimated where available (its
+    // focal, not the camera's stale default), else the given cameras.
     const Camera& effective_camera1 = two_view_geometry->camera1.has_value()
                                           ? *two_view_geometry->camera1
                                           : *image1.camera;
     const Camera& effective_camera2 = two_view_geometry->camera2.has_value()
                                           ? *two_view_geometry->camera2
                                           : *image2.camera;
-    if (use_homography &&
-        UseRayHomographyForGuidedMatching(*two_view_geometry)) {
-      MatchGuidedSiftFeaturesWithRayHomography(
-          max_error,
-          effective_camera1,
-          *image1.keypoints,
-          image1.descriptors->data,
-          effective_camera2,
-          *image2.keypoints,
-          image2.descriptors->data,
-          RayHomographyForGuidedMatching(
-              *two_view_geometry->H, effective_camera1, effective_camera2),
-          *options_.sift,
-          std::numeric_limits<int>::max(),
-          std::numeric_limits<int>::max(),
-          &two_view_geometry->inlier_matches);
-      return;
+    // A spherical camera has no meaningful image plane, so a homography over
+    // pixel coordinates is not a valid model for it. No estimator produces one
+    // today; fail loudly rather than silently dividing by a near-zero z.
+    if (use_homography) {
+      THROW_CHECK(!effective_camera1.IsSpherical());
+      THROW_CHECK(!effective_camera2.IsSpherical());
     }
 
     // The essential matrix path scores in pixels with the tangent Sampson
@@ -1632,10 +1393,8 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
 
  private:
   const FeatureMatchingOptions options_;
-  image_t prev_image_id1_ = kInvalidImageId;
-  image_t prev_image_id2_ = kInvalidImageId;
-  std::shared_ptr<FeatureDescriptorIndex> index1_;
-  std::shared_ptr<FeatureDescriptorIndex> index2_;
+  // Cache descriptor indexes per image to avoid redundant index lookups.
+  ImageFeatureCache<std::shared_ptr<FeatureDescriptorIndex>> index_cache_;
 };
 
 #if defined(COLMAP_METAL_ENABLED)
@@ -1776,23 +1535,9 @@ class SiftMetalFeatureMatcher : public FeatureMatcher {
     if (!use_essential_matrix && !use_fundamental_matrix && !use_homography) {
       return;
     }
-    if (use_homography &&
-        UseRayHomographyForGuidedMatching(*two_view_geometry)) {
-      MatchGuidedSiftFeaturesWithRayHomography(
-          max_error,
-          effective_camera1,
-          *image1.keypoints,
-          image1.descriptors->data,
-          effective_camera2,
-          *image2.keypoints,
-          image2.descriptors->data,
-          RayHomographyForGuidedMatching(
-              *two_view_geometry->H, effective_camera1, effective_camera2),
-          *options_.sift,
-          std::numeric_limits<int>::max(),
-          std::numeric_limits<int>::max(),
-          &two_view_geometry->inlier_matches);
-      return;
+    if (use_homography) {
+      THROW_CHECK(!effective_camera1.IsSpherical());
+      THROW_CHECK(!effective_camera2.IsSpherical());
     }
 
     const Eigen::Matrix3f E_or_F =
@@ -1970,10 +1715,10 @@ std::vector<float> PackCamRaysWithJac(const Camera& camera,
 }
 
 // Mutexes for OpenGL version to protect static variables in SiftGPU.
-// CUDA version doesn't need this as it has its own thread safety.
+// The compute backend doesn't need this as it has its own thread safety.
 static std::map<int, std::unique_ptr<std::mutex>> sift_opengl_mutexes_;
 
-enum class SiftBackend { CUDA, GLSL };
+enum class SiftBackend { COMPUTE, GLSL };
 
 class SiftGPUFeatureMatcher : public FeatureMatcher {
  public:
@@ -2003,18 +1748,18 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
 
     matcher->sift_match_gpu_ = SiftMatchGPU(options.max_num_matches);
 
-#if defined(COLMAP_CUDA_ENABLED)
+#if defined(COLMAP_CUDA_ENABLED) || defined(COLMAP_HIP_ENABLED)
     if (gpu_indices[0] >= 0) {
       matcher->sift_match_gpu_.SetLanguage(
           SiftMatchGPU::SIFTMATCH_CUDA_DEVICE0 + gpu_indices[0]);
     } else {
       matcher->sift_match_gpu_.SetLanguage(SiftMatchGPU::SIFTMATCH_CUDA);
     }
-    matcher->backend_ = SiftBackend::CUDA;
-#else   // COLMAP_CUDA_ENABLED
+    matcher->backend_ = SiftBackend::COMPUTE;
+#else
     matcher->sift_match_gpu_.SetLanguage(SiftMatchGPU::SIFTMATCH_GLSL);
     matcher->backend_ = SiftBackend::GLSL;
-#endif  // COLMAP_CUDA_ENABLED
+#endif  // COLMAP_CUDA_ENABLED || COLMAP_HIP_ENABLED
 
     if (matcher->sift_match_gpu_.VerifyContextGL() == 0) {
       return nullptr;
@@ -2029,15 +1774,15 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
       return nullptr;
     }
 
-#if !defined(COLMAP_CUDA_ENABLED)
+#if !defined(COLMAP_CUDA_ENABLED) && !defined(COLMAP_HIP_ENABLED)
     if (matcher->sift_match_gpu_.GetMaxSift() < options.max_num_matches) {
       LOG(WARNING) << StringPrintf(
           "OpenGL version of SiftGPU only supports a "
-          "maximum of %d matches - consider changing to CUDA-based "
+          "maximum of %d matches - consider changing to CUDA- or HIP-based "
           "feature matching to avoid this limitation.",
           matcher->sift_match_gpu_.GetMaxSift());
     }
-#endif  // COLMAP_CUDA_ENABLED
+#endif  // !COLMAP_CUDA_ENABLED && !COLMAP_HIP_ENABLED
 
     matcher->sift_match_gpu_.gpu_index = gpu_indices[0];
 
@@ -2066,33 +1811,20 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
           *sift_opengl_mutexes_.at(sift_match_gpu_.gpu_index));
     }
 
-    const uint64_t descriptors_hash1 =
-        HashFeatureDescriptors(*image1.descriptors);
-    const uint64_t descriptors_hash2 =
-        HashFeatureDescriptors(*image2.descriptors);
-
     if (prev_image_id1_ == kInvalidImageId || prev_is_guided_ ||
-        prev_image_id1_ != image1.image_id ||
-        prev_descriptors1_ != image1.descriptors.get() ||
-        prev_descriptors_hash1_ != descriptors_hash1) {
+        prev_image_id1_ != image1.image_id) {
       WarnIfMaxNumMatchesReachedGPU(image1.descriptors->data);
       sift_match_gpu_.SetDescriptors(
           0, image1.descriptors->data.rows(), image1.descriptors->data.data());
       prev_image_id1_ = image1.image_id;
-      prev_descriptors1_ = image1.descriptors.get();
-      prev_descriptors_hash1_ = descriptors_hash1;
     }
 
     if (prev_image_id2_ == kInvalidImageId || prev_is_guided_ ||
-        prev_image_id2_ != image2.image_id ||
-        prev_descriptors2_ != image2.descriptors.get() ||
-        prev_descriptors_hash2_ != descriptors_hash2) {
+        prev_image_id2_ != image2.image_id) {
       WarnIfMaxNumMatchesReachedGPU(image2.descriptors->data);
       sift_match_gpu_.SetDescriptors(
           1, image2.descriptors->data.rows(), image2.descriptors->data.data());
       prev_image_id2_ = image2.image_id;
-      prev_descriptors2_ = image2.descriptors.get();
-      prev_descriptors_hash2_ = descriptors_hash2;
     }
 
     prev_is_guided_ = false;
@@ -2121,13 +1853,6 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
                    const Image& image1,
                    const Image& image2,
                    TwoViewGeometry* two_view_geometry) override {
-    static_assert(offsetof(FeatureKeypoint, x) == 0 * sizeof(float),
-                  "Invalid keypoint format");
-    static_assert(offsetof(FeatureKeypoint, y) == 1 * sizeof(float),
-                  "Invalid keypoint format");
-    static_assert(sizeof(FeatureKeypoint) == 6 * sizeof(float),
-                  "Invalid keypoint format");
-
     THROW_CHECK_NOTNULL(two_view_geometry);
     ThrowCheckFeatureTypesMatch(image1, image2, /*check_keypoints=*/true);
 
@@ -2160,55 +1885,23 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
                                           ? *two_view_geometry->camera2
                                           : *image2.camera;
 
-    if (use_homography &&
-        UseRayHomographyForGuidedMatching(*two_view_geometry)) {
-      MatchGuidedSiftFeaturesWithRayHomography(
-          max_error,
-          effective_camera1,
-          *image1.keypoints,
-          image1.descriptors->data,
-          effective_camera2,
-          *image2.keypoints,
-          image2.descriptors->data,
-          RayHomographyForGuidedMatching(
-              *two_view_geometry->H, effective_camera1, effective_camera2),
-          *options_.sift,
-          sift_match_gpu_.GetMaxSift(),
-          options_.max_num_matches,
-          &two_view_geometry->inlier_matches);
-      return;
-    }
-
-    // Protect only OpenGL operations with the global per-device mutex. The
-    // ray-homography fallback above is host-only and may be comparatively
-    // expensive, so it must not serialize unrelated GLSL work.
+    // Protect OpenGL operations with global mutex based on runtime backend
     std::unique_lock<std::mutex> lock;
     if (backend_ == SiftBackend::GLSL) {
       lock = std::unique_lock<std::mutex>(
           *sift_opengl_mutexes_.at(sift_match_gpu_.gpu_index));
     }
 
-    const uint64_t descriptors_hash1 =
-        HashFeatureDescriptors(*image1.descriptors);
-    const uint64_t descriptors_hash2 =
-        HashFeatureDescriptors(*image2.descriptors);
-    const uint64_t keypoints_hash1 = HashFeatureKeypoints(*image1.keypoints);
-    const uint64_t keypoints_hash2 = HashFeatureKeypoints(*image2.keypoints);
-    const uint64_t camera_hash1 =
-        use_essential_matrix ? HashCameraForNormalization(effective_camera1)
-                             : 0;
-    const uint64_t camera_hash2 =
-        use_essential_matrix ? HashCameraForNormalization(effective_camera2)
-                             : 0;
-
+    // The uploaded feature locations depend on the normalizing camera, which is
+    // not a function of the image alone: a shared-focal pair carries a focal
+    // length estimated per pair, so the same image matched against different
+    // partners normalizes differently. The camera is therefore part of the
+    // cache key, alongside the image id and the coordinate space.
     if (prev_image_id1_ == kInvalidImageId || !prev_is_guided_ ||
         prev_image_id1_ != image1.image_id ||
-        prev_descriptors1_ != image1.descriptors.get() ||
-        prev_keypoints1_ != image1.keypoints.get() ||
-        prev_descriptors_hash1_ != descriptors_hash1 ||
-        prev_keypoints_hash1_ != keypoints_hash1 ||
-        prev_camera_hash1_ != camera_hash1 ||
-        use_essential_matrix != prev_use_essential_matrix_) {
+        use_essential_matrix != prev_use_essential_matrix_ ||
+        (use_essential_matrix &&
+         !SameNormalizationCamera(prev_norm_camera1_, effective_camera1))) {
       WarnIfMaxNumMatchesReachedGPU(image1.descriptors->data);
       constexpr size_t kIndex = 0;
       sift_match_gpu_.SetDescriptors(kIndex,
@@ -2221,28 +1914,22 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
                                            cam_rays1.data(),
                                            /*gap=*/0,
                                            kNumCamRayWithJacElems);
+        prev_norm_camera1_ = effective_camera1;
       } else {
         sift_match_gpu_.SetFeatureLocation(
             kIndex,
             reinterpret_cast<const float*>(image1.keypoints->data()),
             kFeatureShapeNumElems);
+        prev_norm_camera1_.reset();
       }
       prev_image_id1_ = image1.image_id;
-      prev_descriptors1_ = image1.descriptors.get();
-      prev_keypoints1_ = image1.keypoints.get();
-      prev_descriptors_hash1_ = descriptors_hash1;
-      prev_keypoints_hash1_ = keypoints_hash1;
-      prev_camera_hash1_ = camera_hash1;
     }
 
     if (prev_image_id2_ == kInvalidImageId || !prev_is_guided_ ||
         prev_image_id2_ != image2.image_id ||
-        prev_descriptors2_ != image2.descriptors.get() ||
-        prev_keypoints2_ != image2.keypoints.get() ||
-        prev_descriptors_hash2_ != descriptors_hash2 ||
-        prev_keypoints_hash2_ != keypoints_hash2 ||
-        prev_camera_hash2_ != camera_hash2 ||
-        use_essential_matrix != prev_use_essential_matrix_) {
+        use_essential_matrix != prev_use_essential_matrix_ ||
+        (use_essential_matrix &&
+         !SameNormalizationCamera(prev_norm_camera2_, effective_camera2))) {
       WarnIfMaxNumMatchesReachedGPU(image2.descriptors->data);
       constexpr size_t kIndex = 1;
       sift_match_gpu_.SetDescriptors(kIndex,
@@ -2255,18 +1942,15 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
                                            cam_rays2.data(),
                                            /*gap=*/0,
                                            kNumCamRayWithJacElems);
+        prev_norm_camera2_ = effective_camera2;
       } else {
         sift_match_gpu_.SetFeatureLocation(
             kIndex,
             reinterpret_cast<const float*>(image2.keypoints->data()),
             kFeatureShapeNumElems);
+        prev_norm_camera2_.reset();
       }
       prev_image_id2_ = image2.image_id;
-      prev_descriptors2_ = image2.descriptors.get();
-      prev_keypoints2_ = image2.keypoints.get();
-      prev_descriptors_hash2_ = descriptors_hash2;
-      prev_keypoints_hash2_ = keypoints_hash2;
-      prev_camera_hash2_ = camera_hash2;
     }
 
     prev_is_guided_ = true;
@@ -2285,6 +1969,9 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
       E_or_F = two_view_geometry->F->cast<float>();
       E_or_F_ptr = E_or_F.data();
     } else if (use_homography) {
+      // See the equivalent check in the CPU matcher.
+      THROW_CHECK(!effective_camera1.IsSpherical());
+      THROW_CHECK(!effective_camera2.IsSpherical());
       H = two_view_geometry->H->cast<float>();
       H_ptr = H.data();
     } else {
@@ -2324,6 +2011,14 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
   }
 
  private:
+  // Whether keypoints normalized with `prev` can be reused for `camera`. Only
+  // the projection matters, so the image dimensions are not compared.
+  static bool SameNormalizationCamera(const std::optional<Camera>& prev,
+                                      const Camera& camera) {
+    return prev.has_value() && prev->model_id == camera.model_id &&
+           prev->params == camera.params;
+  }
+
   void WarnIfMaxNumMatchesReachedGPU(
       const FeatureDescriptorsData& descriptors) {
     if (sift_match_gpu_.GetMaxSift() < descriptors.rows()) {
@@ -2342,18 +2037,10 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
   bool prev_use_essential_matrix_ = false;
   image_t prev_image_id1_ = kInvalidImageId;
   image_t prev_image_id2_ = kInvalidImageId;
-  // Data uploaded for the previous image ids. An image may be re-posted with
-  // the same id but updated keypoints/descriptors, which must be re-uploaded.
-  const FeatureKeypoints* prev_keypoints1_ = nullptr;
-  const FeatureKeypoints* prev_keypoints2_ = nullptr;
-  const FeatureDescriptors* prev_descriptors1_ = nullptr;
-  const FeatureDescriptors* prev_descriptors2_ = nullptr;
-  uint64_t prev_descriptors_hash1_ = 0;
-  uint64_t prev_descriptors_hash2_ = 0;
-  uint64_t prev_keypoints_hash1_ = 0;
-  uint64_t prev_keypoints_hash2_ = 0;
-  uint64_t prev_camera_hash1_ = 0;
-  uint64_t prev_camera_hash2_ = 0;
+  // Cameras the currently uploaded feature locations were normalized with, or
+  // nullopt if raw pixel coordinates were uploaded.
+  std::optional<Camera> prev_norm_camera1_;
+  std::optional<Camera> prev_norm_camera2_;
 };
 #endif  // COLMAP_GPU_ENABLED && !COLMAP_METAL_ENABLED
 

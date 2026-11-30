@@ -211,10 +211,10 @@ void RefineKnownPoses(
           reconstruction.Image(image_ids[i]).FrameId());
     }
   }
-  // The selected block has its own two fixed poses; cameras in all other
-  // blocks remain fixed even when they share a camera with this block.
-  config.FixGauge(colmap::BundleAdjustmentGauge::TWO_CAMS_FROM_WORLD);
-
+  // The selected block has two fixed poses via SetConstantRigFromWorldPose
+  // above, and upstream bundle adjustment floors LM damping instead of fixing
+  // a separate gauge. Cameras in other blocks remain fixed even when sharing
+  // a camera with this block.
   colmap::BundleAdjustmentOptions ba;
   ba.refine_focal_length = false;
   ba.refine_principal_point = false;
@@ -224,8 +224,7 @@ void RefineKnownPoses(
   ba.min_track_length = 3;
   ba.print_summary = false;
   ba.check_if_stopped = check_if_stopped;
-  ba.ceres->loss_function_type =
-      colmap::CeresBundleAdjustmentOptions::LossFunctionType::HUBER;
+  ba.ceres->loss_function_type = colmap::CeresLossFunctionType::HUBER;
   ba.ceres->loss_function_scale = 1.0;
   ba.ceres->solver_options.max_num_iterations = options.max_num_iterations;
   ba.ceres->solver_options.num_threads = num_threads;

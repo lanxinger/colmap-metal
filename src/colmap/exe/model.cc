@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/exe/model.h"
 
@@ -98,6 +71,9 @@ std::vector<Eigen::Vector3d> ConvertCameraLocations(
     const bool ref_is_gps,
     const std::string& alignment_type,
     const std::vector<Eigen::Vector3d>& ref_locations) {
+  if (ref_locations.empty()) {
+    return {};
+  }
   if (ref_is_gps) {
     const GPSTransform gps_transform(GPSTransform::Ellipsoid::WGS84);
     if (alignment_type != "enu") {
@@ -105,7 +81,6 @@ std::vector<Eigen::Vector3d> ConvertCameraLocations(
                    "to ECEF.";
       return gps_transform.EllipsoidToECEF(ref_locations);
     } else {
-      THROW_CHECK(!ref_locations.empty());
       LOG(INFO) << "Converting Alignment Coordinates from GPS (lat/lon/alt) "
                    "to ENU. Using the first GPS coordinate as the ENU origin: "
                 << ref_locations[0].transpose();
@@ -148,10 +123,12 @@ void ReadDatabaseCameraLocations(const std::filesystem::path& database_path,
                                  std::vector<Eigen::Vector3d>* ref_locations) {
   auto database = Database::Open(database_path);
 
-  // Index pose priors by their associated data ID.
+  // Index pose priors with finite positions by their associated data ID.
   NodeHashMap<data_t, PosePrior> pose_priors_by_data_id;
   for (const auto& pose_prior : database->ReadAllPosePriors()) {
-    pose_priors_by_data_id.emplace(pose_prior.corr_data_id, pose_prior);
+    if (pose_prior.HasPosition()) {
+      pose_priors_by_data_id.emplace(pose_prior.corr_data_id, pose_prior);
+    }
   }
 
   for (const auto& image : database->ReadAllImages()) {

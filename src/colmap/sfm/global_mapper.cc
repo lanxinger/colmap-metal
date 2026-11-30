@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/sfm/global_mapper.h"
 
 #include "colmap/estimators/bundle_adjustment_caspar.h"
 #include "colmap/estimators/rotation_averaging.h"
+#include "colmap/estimators/rotation_averaging_ceres.h"
 #include "colmap/math/union_find.h"
 #include "colmap/scene/projection.h"
 #include "colmap/sfm/incremental_mapper.h"
@@ -16,10 +19,8 @@
 namespace colmap {
 namespace {
 
-bool RunBundleAdjustment(
-    const BundleAdjustmentOptions& options,
-    Reconstruction& reconstruction,
-    int max_track_length = std::numeric_limits<int>::max()) {
+bool RunBundleAdjustment(const BundleAdjustmentOptions& options,
+                         Reconstruction& reconstruction) {
   if (reconstruction.NumImages() == 0) {
     LOG(ERROR) << "Cannot run bundle adjustment: no registered images";
     return false;
@@ -33,21 +34,6 @@ bool RunBundleAdjustment(
   for (const auto& [image_id, image] : reconstruction.Images()) {
     if (image.HasPose()) {
       ba_config.AddImage(image_id);
-    }
-  }
-  ba_config.FixGauge(BundleAdjustmentGauge::TWO_CAMS_FROM_WORLD);
-
-  if (max_track_length < std::numeric_limits<int>::max()) {
-    size_t num_points_to_refine = 0;
-    for (const auto& [point3D_id, point3D] : reconstruction.Points3D()) {
-      if (point3D.track.Length() > static_cast<size_t>(max_track_length)) {
-        ba_config.IgnorePoint(point3D_id);
-      } else {
-        ++num_points_to_refine;
-      }
-    }
-    if (num_points_to_refine == 0) {
-      return true;
     }
   }
 
@@ -68,7 +54,7 @@ BundleAdjustmentOptions RefinementBundleAdjustmentOptions(
   custom_ba_options.min_track_length = 0;
   if (custom_ba_options.ceres) {
     custom_ba_options.ceres->loss_function_type =
-        CeresBundleAdjustmentOptions::LossFunctionType::TRIVIAL;
+        CeresLossFunctionType::TRIVIAL;
     custom_ba_options.ceres->solver_options.function_tolerance = 0.0;
     custom_ba_options.ceres->solver_options.gradient_tolerance = 1.0;
     custom_ba_options.ceres->solver_options.parameter_tolerance = 0.0;
@@ -83,6 +69,7 @@ BundleAdjustmentOptions RefinementBundleAdjustmentOptions(
 RotationEstimatorOptions GlobalMapperOptions::RotationAveraging() const {
   RotationEstimatorOptions opts = rotation_averaging;
   opts.refine_sensor_from_rig = refine_sensor_from_rig;
+  opts.ceres->solver_options.num_threads = num_threads;
   if (random_seed >= 0) {
     opts.random_seed = random_seed;
   }
@@ -125,12 +112,22 @@ GlobalMapper::GlobalMapper(std::shared_ptr<const DatabaseCache> database_cache)
     : database_cache_(std::move(THROW_CHECK_NOTNULL(database_cache))) {}
 
 void GlobalMapper::BeginReconstruction(
-    const std::shared_ptr<class Reconstruction>& reconstruction) {
+    const std::shared_ptr<class Reconstruction>& reconstruction,
+    const PoseGraph* pose_graph) {
   THROW_CHECK_NOTNULL(reconstruction);
   reconstruction_ = reconstruction;
   reconstruction_->Load(*database_cache_);
-  pose_graph_ = std::make_shared<class PoseGraph>();
-  pose_graph_->Load(*database_cache_->CorrespondenceGraph());
+  if (pose_graph != nullptr) {
+    FlatHashSet<image_t> image_ids;
+    image_ids.reserve(database_cache_->NumImages());
+    for (const auto& [image_id, _] : database_cache_->Images()) {
+      image_ids.insert(image_id);
+    }
+    pose_graph_ = std::make_shared<PoseGraph>(pose_graph->Subgraph(image_ids));
+  } else {
+    pose_graph_ = std::make_shared<PoseGraph>();
+    pose_graph_->Load(*database_cache_->CorrespondenceGraph());
+  }
 }
 
 std::shared_ptr<Reconstruction> GlobalMapper::Reconstruction() const {
@@ -148,6 +145,9 @@ bool GlobalMapper::RotationAveraging(const RotationEstimatorOptions& options) {
 
   // Read pose priors from the database cache.
   const std::vector<PosePrior>& pose_priors = database_cache_->PosePriors();
+
+  MaybeEstimatePoseGraphRotationCovariances(
+      options, *database_cache_, *pose_graph_);
 
   // First pass: solve rotation averaging on all frames, then filter outlier
   // pairs by rotation error and de-register frames outside the largest
@@ -347,7 +347,7 @@ bool GlobalMapper::GlobalPositioning(const GlobalPositionerOptions& options,
     for (const auto& track_el : point3D.track.Elements()) {
       const auto& image = reconstruction_->Image(track_el.image_id);
       const auto& camera = *image.CameraPtr();
-      if (!camera.has_prior_focal_length) {
+      if (!camera.HasPriorFocalLength()) {
         continue;
       }
       const auto& point2D = image.Point2D(track_el.point2D_idx);
@@ -394,6 +394,13 @@ bool GlobalMapper::IterativeBundleAdjustment(
     if (!skip_fixed_rotation_stage) {
       BundleAdjustmentOptions opts_position_only = options;
       opts_position_only.constant_rig_from_world_rotation = true;
+      // Caspar's pose node is a single retracted Pose3 (rotation+
+      // translation together) with no mechanism to hold rotation
+      // constant while translation is free -- constant_rig_from_world_
+      // rotation is silently ignored when backend == CASPAR.
+      if (opts_position_only.backend == BundleAdjustmentBackend::CASPAR) {
+        opts_position_only.backend = BundleAdjustmentBackend::CERES;
+      }
       if (!RunBundleAdjustment(opts_position_only, *reconstruction_)) {
         return false;
       }
@@ -516,16 +523,6 @@ bool GlobalMapper::IterativeRetriangulateAndRefine(
       ReprojectionErrorType::NORMALIZED);
 
   if (!RunBundleAdjustment(ba_options, *reconstruction_)) {
-    return false;
-  }
-
-  // Joint adjustment can move cameras without updating short tracks excluded
-  // by min_track_length. Refit only those points against the final cameras,
-  // preserving the robustly fitted longer tracks.
-  if (ba_options.refine_points3D && ba_options.min_track_length > 2 &&
-      !RunBundleAdjustment(RefinementBundleAdjustmentOptions(ba_options),
-                           *reconstruction_,
-                           ba_options.min_track_length - 1)) {
     return false;
   }
 

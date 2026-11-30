@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/scene/camera.h"
 
 #include "colmap/scene/point2d.h"
@@ -34,6 +36,17 @@ void BindCamera(py::module& m) {
   AddStringToEnumConstructor(PyCameraModelId);
   py::implicitly_convertible<int, CameraModelId>();
 
+  py::enum_<CameraSource> PyCameraSource(m, "CameraSource");
+  PyCameraSource.value("BEST", CameraSource::BEST)
+      .value("UNKNOWN", CameraSource::UNKNOWN)
+      .value("USER", CameraSource::USER)
+      .value("GUESS", CameraSource::GUESS)
+      .value("EXIF", CameraSource::EXIF)
+      .value("SINGLE_VIEW", CameraSource::SINGLE_VIEW)
+      .value("VIEW_GRAPH", CameraSource::VIEW_GRAPH);
+  AddStringToEnumConstructor(PyCameraSource);
+  py::implicitly_convertible<int, CameraSource>();
+
   py::classh<Camera> PyCamera(m, "Camera");
   PyCamera.def(py::init<>())
       .def_static("create_from_model_id",
@@ -42,7 +55,8 @@ void BindCamera(py::module& m) {
                   "model"_a,
                   "focal_length"_a,
                   "width"_a,
-                  "height"_a)
+                  "height"_a,
+                  "source"_a = CameraSource::UNKNOWN)
       .def_static("create_from_model_name",
                   &Camera::CreateFromModelName,
                   "camera_id"_a,
@@ -50,6 +64,7 @@ void BindCamera(py::module& m) {
                   "focal_length"_a,
                   "width"_a,
                   "height"_a,
+                  "source"_a = CameraSource::UNKNOWN,
                   "Create camera from model name string.")
       .def_readwrite(
           "camera_id", &Camera::camera_id, "Unique identifier of the camera.")
@@ -67,7 +82,30 @@ void BindCamera(py::module& m) {
           "focal_length_x", &Camera::FocalLengthX, &Camera::SetFocalLengthX)
       .def_property(
           "focal_length_y", &Camera::FocalLengthY, &Camera::SetFocalLengthY)
-      .def_readwrite("has_prior_focal_length", &Camera::has_prior_focal_length)
+      .def_property(
+          "has_prior_focal_length",
+          &Camera::HasPriorFocalLength,
+          [](Camera& camera, bool has_prior) {
+            PyErr_WarnEx(
+                PyExc_DeprecationWarning,
+                "Camera.has_prior_focal_length setter is deprecated, set "
+                "Camera.source directly instead.",
+                1);
+            camera.source =
+                has_prior ? CameraSource::USER : CameraSource::GUESS;
+          })
+      .def_property(
+          "source",
+          [](const Camera& camera) { return camera.source; },
+          [](Camera& camera, CameraSource source) {
+            if (source == CameraSource::BEST) {
+              throw py::value_error(
+                  "Camera.source cannot be BEST. BEST is a database query "
+                  "selector, not a valid camera source.");
+            }
+            camera.source = source;
+          },
+          "Origin/source of the camera calibration.")
       .def_property("principal_point_x",
                     &Camera::PrincipalPointX,
                     &Camera::SetPrincipalPointX)
@@ -236,16 +274,19 @@ void BindCamera(py::module& m) {
       .def("img_from_cam",
            &Camera::ImgFromCam,
            "cam_point"_a,
-           "Project point from camera frame to image plane.")
+           "check_cheirality"_a = true,
+           "Project point from camera frame to image plane. Without cheirality "
+           "check, points behind the camera are projected as well.")
       .def(
           "img_from_cam",
           [](const Camera& self,
-             const py::EigenDRef<const Eigen::MatrixX3d>& cam_points) {
+             const py::EigenDRef<const Eigen::MatrixX3d>& cam_points,
+             const bool check_cheirality) {
             const size_t num_points = cam_points.rows();
             std::vector<Eigen::Vector2d> image_points(num_points);
             for (size_t i = 0; i < num_points; ++i) {
               const std::optional<Eigen::Vector2d> image_point =
-                  self.ImgFromCam(cam_points.row(i));
+                  self.ImgFromCam(cam_points.row(i), check_cheirality);
               if (image_point) {
                 image_points[i] = *image_point;
               } else {
@@ -256,7 +297,9 @@ void BindCamera(py::module& m) {
             return image_points;
           },
           "cam_points"_a,
-          "Project list of points from camera frame to image plane.")
+          "check_cheirality"_a = true,
+          "Project list of points from camera frame to image plane. Without "
+          "cheirality check, points behind the camera are projected as well.")
       .def("rescale",
            py::overload_cast<size_t, size_t>(&Camera::Rescale),
            "new_width"_a,
@@ -268,14 +311,8 @@ void BindCamera(py::module& m) {
            "scale"_a,
            "Rescale the camera dimensions and accordingly the "
            "focal length and the principal point.");
-  DefDeprecation(PyCamera, "create", "create_from_model_id");
   MakeDataclass(PyCamera,
-                {"camera_id",
-                 "model",
-                 "width",
-                 "height",
-                 "params",
-                 "has_prior_focal_length"});
+                {"camera_id", "model", "width", "height", "params", "source"});
 
   py::bind_map<CameraMap>(m, "CameraMap");
 }

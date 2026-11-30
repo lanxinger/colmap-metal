@@ -44,7 +44,9 @@ set(colmap_sources
   controllers/incremental_pipeline.cc
   estimators/alignment.cc
   estimators/bundle_adjustment.cc
+  estimators/bundle_adjustment_caspar.cc
   estimators/bundle_adjustment_ceres.cc
+  estimators/ceres_loss_function.cc
   estimators/generalized_pose.cc
   estimators/fundamental_matrix_degensac.cc
   estimators/pose.cc
@@ -61,6 +63,7 @@ set(colmap_sources
   estimators/solvers/relpose_one_sided_focal.cc
   estimators/solvers/relpose_shared_focal.cc
   estimators/solvers/similarity_transform.cc
+  estimators/solvers/utils.cc
   feature/types.cc
   feature/utils.cc
   geometry/bbox.cc
@@ -82,6 +85,7 @@ set(colmap_sources
   optim/random_sampler.cc
   optim/sprt.cc
   optim/support_measurement.cc
+  optim/two_group_sampler.cc
   scene/camera.cc
   scene/correspondence_graph.cc
   scene/database.cc
@@ -89,6 +93,7 @@ set(colmap_sources
   scene/database_cache.cc
   scene/frame.cc
   scene/image.cc
+  scene/imu.cc
   scene/point2d.cc
   scene/point3d.cc
   scene/projection.cc
@@ -104,6 +109,7 @@ set(colmap_sources
   scene/two_view_geometry.cc
   scene/visibility_pyramid.cc
   sensor/database.cc
+  sensor/imu.cc
   sensor/models.cc
   sensor/rig.cc
   sensor/specs.cc
@@ -162,7 +168,6 @@ target_include_directories(colmap_sparse
 target_include_directories(colmap_sparse SYSTEM PRIVATE "${boost_include}")
 target_compile_definitions(colmap_sparse PRIVATE
   EIGEN_MPL2_ONLY
-  COLMAP_HASH_STD
   COLMAP_METAL_ENABLED
   COLMAP_GPU_ENABLED
   COLMAP_IOS_SPARSE_BUILD
@@ -238,6 +243,8 @@ if(COLMAP_IOS_BUILD_TESTS)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bitmap_apple_test.mm")
     add_executable(bitmap_apple_test tests/bitmap_apple_test.mm)
     target_compile_options(bitmap_apple_test PRIVATE -fobjc-arc)
+    target_compile_definitions(bitmap_apple_test PRIVATE
+      GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7)
     target_include_directories(bitmap_apple_test PRIVATE "${COLMAP_ROOT}/src")
     target_link_libraries(bitmap_apple_test PRIVATE colmap_sparse Eigen3::Eigen
                           glog::glog Ceres::ceres)
@@ -254,7 +261,7 @@ if(COLMAP_IOS_BUILD_TESTS)
       "${COLMAP_ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_include_directories(pose_refinement_test SYSTEM PRIVATE "${boost_include}")
     target_compile_definitions(pose_refinement_test PRIVATE
-      COLMAP_HASH_STD EIGEN_MPL2_ONLY GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7)
+      EIGEN_MPL2_ONLY GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7)
     target_link_libraries(pose_refinement_test PRIVATE colmap_sparse
                           Eigen3::Eigen glog::glog Ceres::ceres)
     add_test(NAME pose_refinement_test COMMAND pose_refinement_test)
@@ -265,7 +272,7 @@ if(COLMAP_IOS_BUILD_TESTS)
       "${COLMAP_ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_include_directories(known_pose_reconstruction_test SYSTEM PRIVATE "${boost_include}")
     target_compile_definitions(known_pose_reconstruction_test PRIVATE
-      COLMAP_HASH_STD EIGEN_MPL2_ONLY GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7)
+      EIGEN_MPL2_ONLY GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7)
     target_link_libraries(known_pose_reconstruction_test PRIVATE colmap_sparse
                           Eigen3::Eigen glog::glog Ceres::ceres)
     add_test(NAME known_pose_reconstruction_test COMMAND known_pose_reconstruction_test)

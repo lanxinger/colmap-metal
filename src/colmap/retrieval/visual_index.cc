@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/retrieval/visual_index.h"
 
@@ -37,12 +10,14 @@
 #include "colmap/util/logging.h"
 #include "colmap/util/threading.h"
 
+#include <exception>
 #include <fstream>
 
 #include <Eigen/Core>
 #include <boost/heap/fibonacci_heap.hpp>
 #include <faiss/Clustering.h>
 #include <faiss/IndexFlat.h>
+#include <faiss/IndexIVF.h>
 #include <faiss/index_io.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -52,25 +27,44 @@ namespace colmap {
 namespace retrieval {
 namespace {
 
-std::unique_ptr<faiss::Index> BuildFaissIndex(
-    const VisualIndex::BuildOptions& options,
-    const Eigen::RowMajorMatrixXf& visual_words) {
-  VLOG(2) << "Building flat search index for visual words";
-  auto index = std::make_unique<faiss::IndexFlatL2>(visual_words.cols());
-
+template <typename Func>
+void RunFaissWithNumThreads([[maybe_unused]] const int num_threads,
+                            const Func& func) {
+  std::exception_ptr error;
+#ifdef _OPENMP
 #pragma omp parallel num_threads(1)
+#endif
   {
 #ifdef _OPENMP
-    omp_set_num_threads(GetEffectiveNumThreads(options.num_threads));
+    omp_set_num_threads(GetEffectiveNumThreads(num_threads));
 #ifdef _MSC_VER
     omp_set_nested(1);
 #else
     omp_set_max_active_levels(1);
 #endif
 #endif
-
-    index->add(visual_words.rows(), visual_words.data());
+    // Exceptions cannot cross an OpenMP region. Rethrow after restoring the
+    // caller's OpenMP settings on leaving the region.
+    try {
+      func();
+    } catch (...) {
+      error = std::current_exception();
+    }
   }
+  if (error) {
+    std::rethrow_exception(error);
+  }
+}
+
+std::unique_ptr<faiss::Index> BuildFaissIndex(
+    const VisualIndex::BuildOptions& options,
+    const Eigen::RowMajorMatrixXf& visual_words) {
+  VLOG(2) << "Building flat search index for visual words";
+  auto index = std::make_unique<faiss::IndexFlatL2>(visual_words.cols());
+
+  RunFaissWithNumThreads(options.num_threads, [&] {
+    index->add(visual_words.rows(), visual_words.data());
+  });
 
   return index;
 }
@@ -291,25 +285,33 @@ class FaissVisualIndex : public VisualIndex {
           query_heap_handles;
       NodeHashMap<int, typename FibonacciHeapType::handle_type> db_heap_handles;
 
+      // Sort by descending score and break ties by feature indices instead
+      // of entry addresses, which vary between runs.
+      const auto ScoredFeatureMatchGreater =
+          [](const typename OrderedMatchListType::value_type& a,
+             const typename OrderedMatchListType::value_type& b) {
+            if (a.first != b.first) {
+              return a.first > b.first;
+            }
+            return std::make_pair(a.second.first->feature_idx,
+                                  a.second.second->feature_idx) >
+                   std::make_pair(b.second.first->feature_idx,
+                                  b.second.second->feature_idx);
+          };
+
       for (auto& match_data : query_matches) {
-        std::sort(
-            match_data.second.begin(),
-            match_data.second.end(),
-            std::greater<
-                std::pair<float,
-                          std::pair<const EntryType*, const EntryType*>>>());
+        std::sort(match_data.second.begin(),
+                  match_data.second.end(),
+                  ScoredFeatureMatchGreater);
 
         query_heap_handles[match_data.first] = query_heap.push(std::make_pair(
             -static_cast<int>(match_data.second.size()), match_data.first));
       }
 
       for (auto& match_data : db_matches) {
-        std::sort(
-            match_data.second.begin(),
-            match_data.second.end(),
-            std::greater<
-                std::pair<float,
-                          std::pair<const EntryType*, const EntryType*>>>());
+        std::sort(match_data.second.begin(),
+                  match_data.second.end(),
+                  ScoredFeatureMatchGreater);
 
         db_heap_handles[match_data.first] = db_heap.push(std::make_pair(
             -static_cast<int>(match_data.second.size()), match_data.first));
@@ -434,6 +436,8 @@ class FaissVisualIndex : public VisualIndex {
 
     // Initialize a new inverted index.
     inverted_index_ = InvertedIndexType();
+    image_ids_.clear();
+    prepared_ = false;
     inverted_index_.Initialize(index_->ntotal);
     VLOG(2) << "Initialized inverted index";
 
@@ -558,7 +562,9 @@ class FaissVisualIndex : public VisualIndex {
     clustering.verbose = VLOG_IS_ON(3);
 
     faiss::IndexFlatL2 index(kDescDim);
-    clustering.train(descriptors.rows(), descriptors.data(), index);
+    RunFaissWithNumThreads(options.num_threads, [&] {
+      clustering.train(descriptors.rows(), descriptors.data(), index);
+    });
 
     VLOG(2) << "Quantized into " << options.num_visual_words
             << " visual words with error "
@@ -633,23 +639,24 @@ class FaissVisualIndex : public VisualIndex {
     WordIds word_ids(descriptors.rows(), num_neighbors);
     Eigen::RowMajorMatrixXf distances(descriptors.rows(), num_neighbors);
 
-#pragma omp parallel num_threads(1)
-    {
-#ifdef _OPENMP
-      omp_set_num_threads(GetEffectiveNumThreads(num_threads));
-#ifdef _MSC_VER
-      omp_set_nested(1);
-#else
-      omp_set_max_active_levels(1);
-#endif
-#endif
-
-      index_->search(descriptors.rows(),
-                     descriptors.data(),
-                     num_neighbors,
-                     distances.data(),
-                     word_ids.data());
-    }
+    RunFaissWithNumThreads(num_threads, [&] {
+      if (dynamic_cast<const faiss::IndexIVF*>(index_.get()) != nullptr) {
+        faiss::IVFSearchParameters search_params;
+        search_params.nprobe = num_checks;
+        index_->search(descriptors.rows(),
+                       descriptors.data(),
+                       num_neighbors,
+                       distances.data(),
+                       word_ids.data(),
+                       &search_params);
+      } else {
+        index_->search(descriptors.rows(),
+                       descriptors.data(),
+                       num_neighbors,
+                       distances.data(),
+                       word_ids.data());
+      }
+    });
 
     return word_ids;
   }
@@ -671,6 +678,15 @@ class FaissVisualIndex : public VisualIndex {
 };
 
 }  // namespace
+
+std::unique_ptr<VisualIndex> VisualIndex::Create() { return Create(128, 64); }
+
+std::unique_ptr<VisualIndex> VisualIndex::Create(int desc_dim) {
+  if (desc_dim == 32) {
+    return Create(desc_dim, 16);
+  }
+  return Create(desc_dim, 64);
+}
 
 std::unique_ptr<VisualIndex> VisualIndex::Create(int desc_dim,
                                                  int embedding_dim) {

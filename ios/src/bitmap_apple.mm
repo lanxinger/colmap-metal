@@ -430,44 +430,6 @@ std::vector<uint8_t> RescaleAxis(const std::vector<uint8_t>& source,
   return output;
 }
 
-std::vector<uint8_t> RescaleHighQuality(const Bitmap& source, const int width, const int height) {
-  std::vector<uint8_t> output(CheckedBytes(width, height, source.Channels()));
-  std::vector<uint8_t> source_plane;
-  std::vector<uint8_t> output_plane;
-  if (source.IsRGB()) {
-    source_plane.resize(CheckedBytes(source.Width(), source.Height(), 1));
-    output_plane.resize(CheckedBytes(width, height, 1));
-  }
-  for (int channel = 0; channel < source.Channels(); ++channel) {
-    if (source.IsRGB()) {
-      for (size_t pixel = 0; pixel < source_plane.size(); ++pixel) {
-        source_plane[pixel] = source.RowMajorData()[pixel * 3 + channel];
-      }
-    }
-    vImage_Buffer input = {
-        source.IsGrey() ? const_cast<uint8_t*>(source.RowMajorData().data()) : source_plane.data(),
-        static_cast<vImagePixelCount>(source.Height()),
-        static_cast<vImagePixelCount>(source.Width()),
-        static_cast<size_t>(source.Width())};
-    vImage_Buffer destination = {source.IsGrey() ? output.data() : output_plane.data(),
-                                 static_cast<vImagePixelCount>(height),
-                                 static_cast<vImagePixelCount>(width),
-                                 static_cast<size_t>(width)};
-    // Apple's high-quality Lanczos resampler differs from OIIO's
-    // direction-dependent default. Both preserve the same pixel-center map.
-    if (vImageScale_Planar8(&input, &destination, nullptr, kvImageHighQualityResampling) !=
-        kvImageNoError) {
-      throw std::runtime_error("Apple high-quality bitmap resize failed");
-    }
-    if (source.IsRGB()) {
-      for (size_t pixel = 0; pixel < output_plane.size(); ++pixel) {
-        output[pixel * 3 + channel] = output_plane[pixel];
-      }
-    }
-  }
-  return output;
-}
-
 }  // namespace
 
 Bitmap::Bitmap() : width_(0), height_(0), channels_(0), linear_colorspace_(false) {}
@@ -774,15 +736,12 @@ bool Bitmap::Write(const std::filesystem::path& path, const bool delinearize_col
 void Bitmap::Rescale(const int new_width, const int new_height, const RescaleFilter filter) {
   CheckStorage(*this);
   CheckedBytes(new_width, new_height, channels_);
-  if (filter != RescaleFilter::kBilinear && filter != RescaleFilter::kBox &&
-      filter != RescaleFilter::kHighQuality) {
+  if (filter != RescaleFilter::kBilinear && filter != RescaleFilter::kBox) {
     throw std::invalid_argument("Unknown bitmap resize filter");
   }
   if (new_width == width_ && new_height == height_) return;
   std::vector<uint8_t> output;
-  if (filter == RescaleFilter::kHighQuality) {
-    output = RescaleHighQuality(*this, new_width, new_height);
-  } else if (static_cast<size_t>(new_width) * height_ <= static_cast<size_t>(width_) * new_height) {
+  if (static_cast<size_t>(new_width) * height_ <= static_cast<size_t>(width_) * new_height) {
     auto intermediate = RescaleAxis(data_, width_, height_, channels_, new_width, true, filter);
     output = RescaleAxis(intermediate, new_width, height_, channels_, new_height, false, filter);
   } else {

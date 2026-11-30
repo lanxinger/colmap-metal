@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/scene_clustering.h"
 
@@ -230,6 +203,25 @@ TEST(SceneClustering, Empty) {
   EXPECT_EQ(scene_clustering.GetLeafClusters().size(), 1);
 }
 
+TEST(SceneClustering, EmptyFlatClustersRemoved) {
+  SceneClustering::Options options;
+  options.branching = 4;
+  options.image_overlap = 0;
+  options.is_hierarchical = false;
+  SceneClustering scene_clustering(options);
+  scene_clustering.Partition({{0, 1}}, {10});
+
+  const auto& child_clusters =
+      scene_clustering.GetRootCluster()->child_clusters;
+  EXPECT_LE(child_clusters.size(), 2);
+  std::set<image_t> covered_ids;
+  for (const auto& child : child_clusters) {
+    EXPECT_FALSE(child.image_ids.empty());
+    covered_ids.insert(child.image_ids.begin(), child.image_ids.end());
+  }
+  EXPECT_THAT(covered_ids, ::testing::ElementsAre(0, 1));
+}
+
 TEST(SceneClustering, OneLevel) {
   SceneClustering::Options options;
   options.branching = 2;
@@ -261,6 +253,31 @@ TEST(SceneClustering, ThreeFlatClusters) {
   EXPECT_EQ(scene_clustering.GetLeafClusters().size(), 3);
   EXPECT_THAT(GetLeafImageSets(scene_clustering.GetLeafClusters()),
               UnorderedClustersEq({0, 1}, {2, 3}, {4, 5}));
+}
+
+TEST(SceneClustering, FlatClustersOrderedBySizeThenImageId) {
+  const SceneGraph graph = {
+      {{0, 1}, {2, 3}, {10, 11}, {11, 12}, {10, 12}, {1, 2}, {3, 10}, {12, 0}},
+      {1000, 1000, 1000, 1000, 1000, 1, 1, 1}};
+
+  SceneClustering::Options options;
+  options.branching = 3;
+  options.image_overlap = 0;
+  options.is_hierarchical = false;
+  SceneClustering scene_clustering(options);
+  scene_clustering.Partition(graph.image_pairs, graph.num_inliers);
+
+  const auto& child_clusters =
+      scene_clustering.GetRootCluster()->child_clusters;
+  ASSERT_EQ(child_clusters.size(), 3);
+  for (size_t i = 1; i < child_clusters.size(); ++i) {
+    const auto& prev_ids = child_clusters[i - 1].image_ids;
+    const auto& curr_ids = child_clusters[i].image_ids;
+    EXPECT_TRUE(prev_ids.size() > curr_ids.size() ||
+                (prev_ids.size() == curr_ids.size() &&
+                 prev_ids.front() < curr_ids.front()))
+        << "Cluster " << i - 1 << " ordered before cluster " << i;
+  }
 }
 
 TEST(SceneClustering, ThreeFlatClustersTwoOverlap) {

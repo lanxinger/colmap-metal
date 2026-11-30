@@ -807,3 +807,4 @@ SiftMatchGPU* CreateNewSiftMatchGPU(int max_sift)
 {
 	return new SiftMatchGPU(max_sift);
 }
+

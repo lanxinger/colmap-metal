@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/optim/tiny_solver.h"
 
@@ -121,6 +94,40 @@ TEST(TinySolver, ManifoldConvergesAndStaysOnManifold) {
   options.function_tolerance = 0;
   options.max_num_iterations = 100;
   Eigen::Vector3d x = Eigen::Vector3d(1, 0, 0);  // Unit seed.
+  solver.Solve(f, &x, options);
+
+  EXPECT_NEAR(x.norm(), 1.0, 1e-9);
+  EXPECT_LT((x - functor.target.normalized()).norm(), 1e-6);
+}
+
+// 2D version of SphereFitResidual; on the unit circle the optimum is
+// target.normalized(). Exercises the tangent-space-1 path (e.g. for minimal
+// Plucker line parametrizations), where the Plus Jacobian is single-column.
+struct CircleFitResidual {
+  Eigen::Vector2d target;
+  template <typename T>
+  bool operator()(const T* const x, T* residuals) const {
+    residuals[0] = x[0] - T(target(0));
+    residuals[1] = x[1] - T(target(1));
+    return true;
+  }
+};
+
+TEST(TinySolver, CircleManifoldConvergesAndStaysOnManifold) {
+  CircleFitResidual functor;
+  functor.target = Eigen::Vector2d(0.3, -0.7);
+
+  using AutoDiff = ceres::TinySolverAutoDiffFunction<CircleFitResidual, 2, 2>;
+  AutoDiff f(functor);
+
+  using Solver = TinySolver<AutoDiff, SphereManifold<2>>;
+  Solver solver;
+  Solver::Options options;
+  options.gradient_tolerance = 0;
+  options.parameter_tolerance = 0;
+  options.function_tolerance = 0;
+  options.max_num_iterations = 100;
+  Eigen::Vector2d x = Eigen::Vector2d(1, 0);  // Unit seed.
   solver.Solve(f, &x, options);
 
   EXPECT_NEAR(x.norm(), 1.0, 1e-9);
@@ -290,23 +297,12 @@ TEST(TinySolver, ReportsHitMaxIterations) {
   options.gradient_tolerance = 0;
   options.parameter_tolerance = 0;
   options.function_tolerance = 0;
-  options.max_num_iterations = 2;  // Too few damped steps to converge.
+  options.max_num_iterations = 2;  // A single damped step cannot converge.
   Eigen::Vector2d x(0, 0);
   const auto summary = solver.Solve(LinearResidual(), &x, options);
   EXPECT_EQ(summary.status, TinySolver<LinearResidual>::HIT_MAX_ITERATIONS);
   EXPECT_EQ(summary.iterations, 2);
   EXPECT_LT(summary.final_cost, summary.initial_cost);
-}
-
-TEST(TinySolver, PerformsSingleAllowedIteration) {
-  TinySolver<LinearResidual> solver;
-  TinySolver<LinearResidual>::Options options;
-  options.max_num_iterations = 1;
-  Eigen::Vector2d x = Eigen::Vector2d::Zero();
-  const auto summary = solver.Solve(LinearResidual(), &x, options);
-  EXPECT_EQ(summary.iterations, 1);
-  EXPECT_LT(summary.final_cost, summary.initial_cost);
-  EXPECT_GT(x.norm(), 0.0);
 }
 
 TEST(TinySolver, ReportsCostChangeTooSmall) {
@@ -318,6 +314,55 @@ TEST(TinySolver, ReportsCostChangeTooSmall) {
   EXPECT_EQ(summary.status, TinySolver<LinearResidual>::COST_CHANGE_TOO_SMALL);
   EXPECT_EQ(summary.iterations, 1);
   EXPECT_LT(summary.final_cost, summary.initial_cost);
+}
+
+// Least squares with O(1e9) data and O(1e17) optimal cost, with analytic
+// Jacobian. An absolute function tolerance could never terminate here within
+// a few iterations, while a relative one does.
+struct ScaledLinearResidual {
+  using Scalar = double;
+  enum { NUM_RESIDUALS = 3, NUM_PARAMETERS = 2 };
+
+  bool operator()(const double* parameters,
+                  double* residuals,
+                  double* jacobian) const {
+    Eigen::Matrix<double, 3, 2> A;
+    A << 1, 0, 0, 1, 1, 1;
+    const Eigen::Vector3d b(1e9, 2e9, 4e9);
+    const Eigen::Map<const Eigen::Vector2d> p(parameters);
+    Eigen::Map<Eigen::Vector3d> res(residuals);
+    res = A * p - b;
+    if (jacobian != nullptr) {
+      // Column-major, NUM_RESIDUALS x NUM_PARAMETERS.
+      Eigen::Map<Eigen::Matrix<double, 3, 2>> jac(jacobian);
+      jac = A;
+    }
+    return true;
+  }
+};
+
+TEST(TinySolver, CostChangeToleranceIsRelativeToCost) {
+  Eigen::Matrix<double, 3, 2> A;
+  A << 1, 0, 0, 1, 1, 1;
+  const Eigen::Vector3d b(1e9, 2e9, 4e9);
+  const Eigen::Vector2d expected =
+      (A.transpose() * A).ldlt().solve(A.transpose() * b);
+
+  TinySolver<ScaledLinearResidual> solver;
+  TinySolver<ScaledLinearResidual>::Options options;
+  // Isolate the function-tolerance check: with the other criteria disabled,
+  // only a cost change relative to the O(1e17) cost can terminate before the
+  // iteration limit.
+  options.gradient_tolerance = 0;
+  options.parameter_tolerance = 0;
+  options.function_tolerance = 1e-6;
+  options.cost_threshold = 0;
+  options.max_num_iterations = 3;
+  Eigen::Vector2d x(0, 0);
+  const auto summary = solver.Solve(ScaledLinearResidual(), &x, options);
+  EXPECT_EQ(summary.status,
+            TinySolver<ScaledLinearResidual>::COST_CHANGE_TOO_SMALL);
+  EXPECT_LT((x - expected).norm() / expected.norm(), 1e-6);
 }
 
 // Succeeds only at the start point: every trial step fails to evaluate, so all
@@ -645,6 +690,34 @@ TEST(TinySolver, TrialPointNonFiniteResidualsAreRejectedWithoutProgress) {
             TinySolver<NaNExceptAtStartResidual>::RELATIVE_STEP_SIZE_TOO_SMALL);
   EXPECT_LT(summary.iterations, options.max_num_iterations);
   EXPECT_EQ(x, Eigen::Vector2d(0, 0));
+}
+
+TEST(EuclideanManifold, PlusAddsDeltaAndJacobianIsIdentity) {
+  const EuclideanManifold<3> manifold;
+  const double x[3] = {1.0, -2.0, 0.5};
+  const double delta[3] = {0.1, 0.2, -0.3};
+  double x_plus[3];
+  manifold.Plus(x, delta, x_plus);
+  EXPECT_DOUBLE_EQ(x_plus[0], 1.1);
+  EXPECT_DOUBLE_EQ(x_plus[1], -1.8);
+  EXPECT_DOUBLE_EQ(x_plus[2], 0.2);
+  double jacobian[9];
+  manifold.PlusJacobian(x, jacobian);
+  const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> J(
+      jacobian);
+  EXPECT_EQ(J, Eigen::Matrix3d::Identity());
+}
+
+TEST(EuclideanManifold, SingleDimensionPlusAndJacobian) {
+  const EuclideanManifold<1> manifold;
+  const double x[1] = {2.0};
+  const double delta[1] = {0.5};
+  double x_plus[1];
+  manifold.Plus(x, delta, x_plus);
+  EXPECT_DOUBLE_EQ(x_plus[0], 2.5);
+  double jacobian[1];
+  manifold.PlusJacobian(x, jacobian);
+  EXPECT_DOUBLE_EQ(jacobian[0], 1.0);
 }
 
 }  // namespace

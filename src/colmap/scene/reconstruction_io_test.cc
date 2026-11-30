@@ -1,41 +1,17 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/scene/reconstruction_io.h"
 
 #include "colmap/scene/synthetic.h"
+#include "colmap/util/endian.h"
 #include "colmap/util/testing.h"
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <locale>
 #include <sstream>
+#include <stdexcept>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -395,6 +371,21 @@ TEST_P(ParameterizedReaderWriterTests, RoundtripImageNamesWithWhitespace) {
   EXPECT_EQ(orig.Images(), test.Images());
 }
 
+TEST(ReconstructionBinary, ReadImagesRejectsUnterminatedNames) {
+  std::stringstream stream;
+  WriteBinaryLittleEndian<uint64_t>(&stream, 1);  // num_reg_images
+  WriteBinaryLittleEndian<image_t>(&stream, 1);
+  for (int i = 0; i < 7; ++i) {
+    WriteBinaryLittleEndian<double>(&stream, 0);  // cam_from_world
+  }
+  WriteBinaryLittleEndian<camera_t>(&stream, 1);
+  stream << "image.png";  // Missing '\0' terminator.
+  Reconstruction reconstruction;
+  EXPECT_THAT([&] { ReadImagesBinary(reconstruction, stream); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("Image name must be null-terminated")));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     ReaderWriterTests,
     ParameterizedReaderWriterTests,
@@ -437,6 +428,34 @@ TEST(ExportNVM, UnsupportedCameraModel) {
   const auto nvm_path = test_dir / "export.nvm";
 
   EXPECT_FALSE(ExportNVM(reconstruction, nvm_path));
+}
+
+TEST(ExportNVM, FeatureCoordinatesRelativeToImageCenter) {
+  Reconstruction reconstruction;
+  Camera camera = Camera::CreateFromModelId(
+      1, SimplePinholeCameraModel::model_id, 700, 640, 481);
+  // The NVM origin is the image center, not the principal point.
+  camera.SetPrincipalPointX(300);
+  camera.SetPrincipalPointY(260);
+  reconstruction.AddCameraWithTrivialRig(camera);
+  Image image;
+  image.SetImageId(1);
+  image.SetCameraId(1);
+  image.SetName("1.jpg");
+  image.SetPoints2D({Eigen::Vector2d(350, 220.5)});
+  reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
+  Track track;
+  track.AddElement(1, 0);
+  reconstruction.AddPoint3D(Eigen::Vector3d(0, 0, 5), track);
+
+  const auto nvm_path = CreateTestDir() / "export.nvm";
+  ASSERT_TRUE(ExportNVM(reconstruction, nvm_path));
+  std::ifstream file(nvm_path);
+  const std::vector<std::string> tokens{
+      std::istream_iterator<std::string>(file), {}};
+  ASSERT_GE(tokens.size(), 2);
+  EXPECT_EQ(std::stod(tokens[tokens.size() - 2]), 30);
+  EXPECT_EQ(std::stod(tokens[tokens.size() - 1]), -20);
 }
 
 TEST(ExportCam, Nominal) {
@@ -590,6 +609,8 @@ TEST(ExportVRML, Nominal) {
       reconstruction, images_path, points3D_path, image_scale, image_rgb);
   EXPECT_TRUE(std::filesystem::exists(images_path));
   EXPECT_TRUE(std::filesystem::exists(points3D_path));
+  EXPECT_THAT(ReadFileAsString(images_path),
+              testing::StartsWith("#VRML V2.0 utf8\n"));
 }
 
 // Custom numpunct facet that uses comma as decimal separator, for testing

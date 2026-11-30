@@ -1,36 +1,10 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/estimators/alignment.h"
 
 #include "colmap/estimators/solvers/similarity_transform.h"
 #include "colmap/geometry/pose.h"
+#include "colmap/geometry/pose_prior.h"
 #include "colmap/math/math.h"
 #include "colmap/optim/loransac.h"
 #include "colmap/scene/projection.h"
@@ -241,10 +215,7 @@ bool AlignReconstructionToPosePriors(
     const Reconstruction& src_reconstruction,
     const std::vector<PosePrior>& tgt_pose_priors,
     RANSACOptions ransac_options,
-    const double prior_position_fallback_stddev,
     Sim3d* tgt_from_src) {
-  THROW_CHECK_GT(prior_position_fallback_stddev, 0.0);
-
   std::vector<Eigen::Vector3d> src;
   std::vector<Eigen::Vector3d> tgt;
   std::vector<double> rms_vars;
@@ -256,6 +227,15 @@ bool AlignReconstructionToPosePriors(
   for (const auto& pose_prior : tgt_pose_priors) {
     if (pose_prior.corr_data_id.sensor_id.type == SensorType::CAMERA &&
         pose_prior.HasPosition()) {
+      if (pose_prior.coordinate_system ==
+          PosePrior::CoordinateSystem::UNDEFINED) {
+        LOG_FIRST_N(WARNING, 1) << "Pose priors have UNDEFINED coordinate "
+                                   "system; assuming Cartesian.";
+      } else {
+        THROW_CHECK(pose_prior.coordinate_system ==
+                    PosePrior::CoordinateSystem::CARTESIAN)
+            << "Pose priors must be in a Cartesian coordinate system";
+      }
       THROW_CHECK(tgt_image_to_pose_prior
                       .emplace(pose_prior.corr_data_id.id, pose_prior)
                       .second)
@@ -282,12 +262,9 @@ bool AlignReconstructionToPosePriors(
   }
 
   if (ransac_options.max_error <= 0) {
-    if (rms_vars.empty()) {
-      LOG(WARNING) << "No pose priors with valid covariance found.";
-      rms_vars.push_back(prior_position_fallback_stddev *
-                         prior_position_fallback_stddev);
-    }
-
+    THROW_CHECK(!rms_vars.empty())
+        << "Either set ransac_options.max_error > 0 or provide pose prior "
+           "position covariances";
     // Scale the median RMS variance by the 95% chi-square quantile for 3 DOF.
     ransac_options.max_error =
         std::sqrt(kChiSquare95ThreeDof * Median(rms_vars));

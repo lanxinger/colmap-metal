@@ -28,7 +28,7 @@ or a Qt/OpenGL context. Metal also accelerates supported image warping and is
 selected automatically for eligible large-image undistortion, with a CPU
 fallback.
 
-Optional ONNX builds include ALIKED, LoMa and LightGlue. When GPU use is enabled
+Optional ONNX builds include ALIKED, LoMa, LightGlue and FlexGlue. When GPU use is enabled
 on macOS, supported model subgraphs can run through CoreML, with CPU fallbacks
 for unsupported operations or models. ONNX brute-force matching runs on CPU.
 See the [feature and matcher guide](doc/features.rst) for model options.
@@ -78,10 +78,8 @@ See [installation details](doc/install.rst) for other platforms and dependencies
 To install the CLI, libraries and Metal shader resources into `install/`, run
 `cmake --install build-metal`. The examples below use the build-tree executable.
 
-The desktop hash-container backend defaults to `STD`.
-`-DCOLMAP_HASH_MAP_BACKEND=BOOST` requires Boost 1.84 or newer. This choice is part
-of the C++ ABI: COLMAP, PyCOLMAP and other libraries sharing COLMAP objects in one
-process must use the same backend. See the [build notes](doc/install.rst).
+Hash containers use `boost::unordered` (requiring Boost 1.84 or newer, with
+`FETCH_BOOST=ON` fallback). See the [build notes](doc/install.rst).
 
 ### Enable dense reconstruction
 
@@ -166,10 +164,9 @@ ctest --test-dir build-metal --output-on-failure
 ```
 
 The [Mac CI workflow](.github/workflows/build-mac.yml) runs
-[`scripts/ci-macos.sh`](scripts/ci-macos.sh) for three Metal configurations on
-one arm64 runner: STD and BOOST hash backends with `MVS_ENABLED=OFF`, and STD
-with `MVS_ENABLED=ON`. Benchmark-script tests check reporting and selection,
-not GPU correctness or speed.
+[`scripts/ci-macos.sh`](scripts/ci-macos.sh) for two Metal configurations on
+one arm64 runner: `MVS_ENABLED=OFF` and `MVS_ENABLED=ON`. Benchmark-script tests
+check reporting and selection, not GPU correctness or speed.
 
 ColmapSparse Swift package (iOS and macOS)
 -----------------------------------------
@@ -334,7 +331,8 @@ refers only to the license for COLMAP itself, independent of its thirdparty
 dependencies, which are separately licensed. Building COLMAP with these
 dependencies may affect the resulting COLMAP license.
 
-    Copyright (c), ETH Zurich and UNC Chapel Hill.
+    Copyright (c) 2016, ETH Zurich and UNC Chapel Hill.
+    Copyright (c) 2016-2026, The COLMAP Contributors.
     All rights reserved.
 
     Redistribution and use in source and binary forms, with or without

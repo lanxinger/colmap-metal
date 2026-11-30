@@ -1,9 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/scene/pose_graph.h"
 
 #include "colmap/math/connected_components.h"
 #include "colmap/util/hash_containers.h"
-
-#include <algorithm>
 
 namespace colmap {
 namespace {
@@ -51,6 +51,52 @@ void PoseGraph::Load(const CorrespondenceGraph& corr_graph) {
   }
 
   LOG(INFO) << "Loaded " << edges_.size() << " edges into pose graph";
+}
+
+void PoseGraph::AddRigEdges(const Reconstruction& reconstruction,
+                            const FlatHashSet<image_t>& active_image_ids,
+                            bool refine_sensor_from_rig) {
+  FlatHashMap<frame_t, std::pair<image_t, Rigid3d>> frame_images;
+  FlatHashSet<image_t> calibrated_image_ids;
+  std::vector<image_t> image_ids(active_image_ids.begin(),
+                                 active_image_ids.end());
+  std::sort(image_ids.begin(), image_ids.end());
+  for (const image_t image_id : image_ids) {
+    const auto& image = reconstruction.Image(image_id);
+    Rigid3d cam_from_rig;
+    if (!image.IsRefInFrame()) {
+      const auto& pose = image.FramePtr()->RigPtr()->MaybeSensorFromRig(
+          image.CameraPtr()->SensorId());
+      if (!pose.has_value() || !pose->rotation().coeffs().allFinite() ||
+          (refine_sensor_from_rig && pose->translation().hasNaN())) {
+        continue;
+      }
+      cam_from_rig = *pose;
+    }
+    calibrated_image_ids.insert(image_id);
+    const auto [it, inserted] =
+        frame_images.try_emplace(image.FrameId(), image_id, cam_from_rig);
+    if (!inserted) {
+      const auto& [first_image_id, first_cam_from_rig] = it->second;
+      const auto [entry, edge_inserted] =
+          edges_.try_emplace(ImagePairToPairId(first_image_id, image_id));
+      auto& edge = entry->second;
+      if (edge_inserted) {
+        edge.cam2_from_cam1 = cam_from_rig * Inverse(first_cam_from_rig);
+        if (ShouldSwapImagePair(first_image_id, image_id)) edge.Invert();
+        edge.valid = false;
+      }
+    }
+  }
+  for (auto& [pair_id, edge] : edges_) {
+    const auto [image_id1, image_id2] = PairIdToImagePair(pair_id);
+    if (calibrated_image_ids.count(image_id1) &&
+        calibrated_image_ids.count(image_id2) &&
+        reconstruction.Image(image_id1).FrameId() ==
+            reconstruction.Image(image_id2).FrameId()) {
+      edge.prior = true;
+    }
+  }
 }
 
 std::vector<FlatHashSet<frame_t>> PoseGraph::ConnectedFrameComponents(
@@ -113,35 +159,6 @@ FlatHashSet<frame_t> PoseGraph::LargestConnectedFrameComponent(
   return {largest_component.begin(), largest_component.end()};
 }
 
-FlatHashSet<frame_t> PoseGraph::ComputeLargestConnectedFrameComponent(
-    const Reconstruction& reconstruction, bool filter_unregistered) const {
-  return LargestConnectedFrameComponent(reconstruction, filter_unregistered);
-}
-
-int PoseGraph::MarkConnectedComponents(const Reconstruction& reconstruction,
-                                       NodeHashMap<frame_t, int>& cluster_ids,
-                                       int min_num_images) const {
-  const std::vector<FlatHashSet<frame_t>> components =
-      ConnectedFrameComponents(reconstruction, /*filter_unregistered=*/false);
-
-  cluster_ids.clear();
-  for (const auto& [frame_id, frame] : reconstruction.Frames()) {
-    cluster_ids[frame_id] = -1;
-  }
-
-  int num_components = 0;
-  for (const FlatHashSet<frame_t>& component : components) {
-    if (static_cast<int>(component.size()) < min_num_images) {
-      break;
-    }
-    for (const frame_t frame_id : component) {
-      cluster_ids[frame_id] = num_components;
-    }
-    ++num_components;
-  }
-  return num_components;
-}
-
 void PoseGraph::InvalidatePairsOutsideActiveImageIds(
     const FlatHashSet<image_t>& active_image_ids) {
   for (const auto& [pair_id, edge] : edges_) {
@@ -151,6 +168,17 @@ void PoseGraph::InvalidatePairsOutsideActiveImageIds(
       SetInvalidEdge(pair_id);
     }
   }
+}
+
+PoseGraph PoseGraph::Subgraph(const FlatHashSet<image_t>& image_ids) const {
+  PoseGraph subgraph;
+  for (const auto& [pair_id, edge] : edges_) {
+    const auto [image_id1, image_id2] = PairIdToImagePair(pair_id);
+    if (image_ids.count(image_id1) && image_ids.count(image_id2)) {
+      subgraph.edges_.emplace(pair_id, edge);
+    }
+  }
+  return subgraph;
 }
 
 }  // namespace colmap

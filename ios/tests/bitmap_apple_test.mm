@@ -299,8 +299,7 @@ void RotationAndResizing() {
   Require(stripe.RowMajorData() == std::vector<uint8_t>({128, 128}),
           "Box reduction integrates pixel areas");
   for (const auto filter : {Bitmap::RescaleFilter::kBilinear,
-                            Bitmap::RescaleFilter::kBox,
-                            Bitmap::RescaleFilter::kHighQuality}) {
+                            Bitmap::RescaleFilter::kBox}) {
     Bitmap constant(13, 9, true);
     constant.Fill(Color(30, 90, 170));
     constant.Rescale(4, 6, filter);
@@ -311,10 +310,6 @@ void RotationAndResizing() {
       }
     }
   }
-  Bitmap high_quality(7, 1, false);
-  high_quality.RowMajorData() = {0, 20, 40, 60, 80, 100, 120};
-  high_quality.Rescale(14, 1, Bitmap::RescaleFilter::kHighQuality);
-  Near(high_quality.GetPixel(6, 0)->r, 55, 2, "Lanczos center-coordinate map");
   Bitmap thumbnail(16, 8, false);
   Near(thumbnail.Thumbnail(5), 5 / 16.0, 1e-12, "Thumbnail scale");
   Require(thumbnail.Width() == 5 && thumbnail.Height() == 3,

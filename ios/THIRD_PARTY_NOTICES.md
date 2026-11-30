@@ -11,7 +11,7 @@ target in `ios/CMakeLists.txt`; the desktop COLMAP dependency graph is different
 | Ceres Solver | [2.2.0](https://github.com/ceres-solver/ceres-solver/tree/2.2.0) | `Licenses/Ceres-LICENSE.txt`, including its bundled dependency notices |
 | Eigen | [3.4.0, unmodified source archive](https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz) | `Licenses/Eigen-COPYING-MPL2.txt`, `Eigen-COPYING-BSD.txt`, `Eigen-COPYING-APACHE.txt`, `Eigen-COPYING-MINPACK.txt` |
 | glog | [0.7.1](https://github.com/google/glog/tree/v0.7.1) | `Licenses/glog-COPYING.txt` |
-| PoseLib | [fa7280fee27f97aff31ae7f98bab7f583fac7d08](https://github.com/PoseLib/PoseLib/tree/fa7280fee27f97aff31ae7f98bab7f583fac7d08) | `Licenses/PoseLib-LICENSE.txt` |
+| PoseLib | [1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b](https://github.com/PoseLib/PoseLib/tree/1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b) | `Licenses/PoseLib-LICENSE.txt` |
 | Boost headers | [1.92.0](https://github.com/boostorg/boost/tree/boost-1.92.0) | `Licenses/Boost-LICENSE-1.0.txt` |
 
 Eigen source is available at the link above; the build uses the original archive

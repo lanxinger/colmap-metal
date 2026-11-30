@@ -59,8 +59,8 @@ shasum -a 256 "$boost_archive" "$COLMAP_IOS_BOOST_INCLUDE/boost/version.hpp" \
 # The three SDK builds intentionally share one build root and run sequentially.
 run_logged native-build bash scripts/build-ios.sh all
 native_host="$COLMAP_IOS_BUILD_ROOT/core/macosx-arm64"
-run_logged native-bitmap ctest --test-dir "$native_host" \
-  --output-on-failure --no-tests=error -R '^bitmap_apple_test$'
+run_logged native-tests ctest --test-dir "$native_host" \
+  --output-on-failure --no-tests=error
 run_logged native-sparse "$native_host/sparse_smoke" --test "$native_host/sift.metallib"
 run_logged swift-host swift test --package-path "$repo_dir" \
   --scratch-path "$ci_root/swift-host" --configuration release \

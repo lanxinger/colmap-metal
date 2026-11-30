@@ -69,6 +69,7 @@ if(FETCH_FAISS)
     # (per-file /arch flags in the dd block of faiss/CMakeLists.txt).
     set(FAISS_OPT_LEVEL dd)
     set(FAISS_ENABLE_GPU OFF)
+    set(FAISS_ENABLE_METAL OFF)
     set(FAISS_ENABLE_PYTHON OFF)
     set(FAISS_ENABLE_MKL OFF)
     set(BUILD_TESTING OFF)

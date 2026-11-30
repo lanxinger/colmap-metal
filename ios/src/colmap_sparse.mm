@@ -8,8 +8,6 @@
 #include "colmap/sensor/rig.h"
 #include "colmap/util/cache.h"
 
-#include <ceres/ceres.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,6 +28,7 @@
 #include "pose_refinement.h"
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#include <ceres/ceres.h>
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -287,7 +286,8 @@ void GuideMatches(sift_metal::SiftMetalMatcher& matcher,
   std::array<float, 9> packed;
   for (int r = 0; r < 3; ++r)
     for (int c = 0; c < 3; ++c) packed[3 * r + c] = matrix(r, c);
-  if (!std::all_of(packed.begin(), packed.end(), [](float value) { return std::isfinite(value); })) {
+  if (!std::all_of(
+          packed.begin(), packed.end(), [](float value) { return std::isfinite(value); })) {
     return;
   }
   std::vector<sift_metal::MatchResult> matches;
@@ -587,8 +587,7 @@ std::shared_ptr<colmap::Reconstruction> Map(cm_sparse_job& job,
   // reconstruction grows.
   options->ba_sparse_linear_algebra_library_type = "ACCELERATE_SPARSE";
   options->ba_dense_linear_algebra_library_type =
-      ceres::IsDenseLinearAlgebraLibraryTypeAvailable(ceres::LAPACK) ? "LAPACK"
-                                                                     : "EIGEN";
+      ceres::IsDenseLinearAlgebraLibraryTypeAvailable(ceres::LAPACK) ? "LAPACK" : "EIGEN";
   auto manager = std::make_shared<colmap::ReconstructionManager>();
   colmap::IncrementalPipeline pipeline(options, database, manager);
   pipeline.SetCheckIfStoppedFunc([&job] { return job.cancelled.load() || job.TimedOut(); });

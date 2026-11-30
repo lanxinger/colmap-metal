@@ -133,15 +133,15 @@ cm_sparse_default_pose_refinement_options(void);
 // are JPEG/PNG/HEIC, at most 16 MP, and 32..8192 pixels per axis. Published
 // filenames preserve capture-array order; only the largest connected model and
 // its registered images are exported.
-CM_SPARSE_API cm_sparse_status cm_sparse_job_create(
-    const cm_sparse_image* images,
-    size_t image_count,
-    const cm_sparse_options* options,
-    const char* output_path,
-    const char* metallib_path,
-    cm_sparse_job** job,
-    char* error_buffer,
-    size_t error_capacity);
+CM_SPARSE_API cm_sparse_status
+cm_sparse_job_create(const cm_sparse_image* images,
+                     size_t image_count,
+                     const cm_sparse_options* options,
+                     const char* output_path,
+                     const char* metallib_path,
+                     cm_sparse_job** job,
+                     char* error_buffer,
+                     size_t error_capacity);
 
 // Refines known poses through feature matching, fixed-pose triangulation, then
 // bundle adjustment. At least three inputs are required; all inputs and poses
@@ -151,8 +151,9 @@ CM_SPARSE_API cm_sparse_status cm_sparse_job_create(
 // Only the largest strongly supported group can move, with its own first and
 // farthest poses fixed. Groups joined through only one camera are treated
 // separately. Other cameras retain their input poses. A failed solve,
-// insufficient supported cameras, or excessive correction rejects the candidate.
-// Successful output retains all input images and fixed camera calibrations.
+// insufficient supported cameras, or excessive correction rejects the
+// candidate. Successful output retains all input images and fixed camera
+// calibrations.
 CM_SPARSE_API cm_sparse_status cm_sparse_job_create_with_poses(
     const cm_sparse_image* images,
     const cm_sparse_pose* poses,

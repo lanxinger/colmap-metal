@@ -26,10 +26,16 @@ if(METAL_ENABLED)
     set(IMAGE_WARP_METALLIB
         "${CMAKE_CURRENT_BINARY_DIR}/image_warp.metallib")
 
+    set(IMAGE_WARP_METAL_FLAGS -fno-fast-math)
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+        list(APPEND IMAGE_WARP_METAL_FLAGS
+             "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
+
     add_custom_command(
         OUTPUT ${IMAGE_WARP_METAL_AIR}
         COMMAND xcrun -sdk macosx metal
-            -fno-fast-math
+            ${IMAGE_WARP_METAL_FLAGS}
             -c ${IMAGE_WARP_METAL_SHADER}
             -o ${IMAGE_WARP_METAL_AIR}
         DEPENDS ${IMAGE_WARP_METAL_SHADER}

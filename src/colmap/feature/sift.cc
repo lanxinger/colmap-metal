@@ -824,7 +824,8 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
     }
 
     // SIFTDescriptor.metal already outputs L2-normalized floats; quantize
-    // directly in-place without an intermediate matrix copy or redundant L2 norm.
+    // directly in-place without an intermediate matrix copy or redundant L2
+    // norm.
     descriptors->data.resize(num_features, kSiftDescriptorDim);
     descriptors->type = FeatureExtractorType::SIFT;
     if (options_.sift->normalization ==
@@ -848,8 +849,7 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
         const float inv_l1 = l1_norm > 0.0f ? (1.0f / l1_norm) : 0.0f;
         uint8_t* dst_row = descriptors->data.row(r).data();
         for (int c = 0; c < kSiftDescriptorDim; ++c) {
-          const float v =
-              l1_norm > 0.0f ? std::sqrt(row[c] * inv_l1) : row[c];
+          const float v = l1_norm > 0.0f ? std::sqrt(row[c] * inv_l1) : row[c];
           dst_row[c] = TruncateCast<float, uint8_t>(std::round(512.0f * v));
         }
       }

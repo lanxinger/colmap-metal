@@ -419,6 +419,147 @@ TEST(PatchMatchMetal, GeometricConsistencyAndFilter) {
   EXPECT_EQ(num_in_graph, num_valid_total);
 }
 
+TEST(PatchMatchMetal, OddDimensions) {
+  if (!HasMetalDevice()) {
+    GTEST_SKIP() << "No Metal device available";
+  }
+
+  constexpr int kOddWidth = 137;
+  constexpr int kOddHeight = 113;
+  SyntheticPlane plane;
+  TestProblem test_problem(plane);
+  for (int i = 0; i < plane.NumCameras(); ++i) {
+    test_problem.images[i] = plane.CreateImage(i, kOddWidth, kOddHeight);
+  }
+
+  PatchMatch patch_match(CreateOptions(), test_problem.problem);
+  patch_match.Run();
+
+  const DepthMap depth_map = patch_match.GetDepthMap();
+  ASSERT_EQ(depth_map.GetWidth(), kOddWidth);
+  ASSERT_EQ(depth_map.GetHeight(), kOddHeight);
+
+  constexpr int kBorder = 12;
+  size_t num_visible = 0;
+  size_t num_inliers = 0;
+  for (int row = 0; row < kOddHeight; ++row) {
+    for (int col = 0; col < kOddWidth; ++col) {
+      const float depth = depth_map.Get(row, col);
+      ASSERT_TRUE(std::isfinite(depth));
+      ASSERT_GE(depth, 0.0f);
+      if (col < kBorder || row < kBorder || col >= kOddWidth - kBorder ||
+          row >= kOddHeight - kBorder) {
+        continue;
+      }
+      bool visible = true;
+      for (int cam_idx = 1; cam_idx < plane.NumCameras(); ++cam_idx) {
+        const Eigen::Vector2d xy = plane.Project(cam_idx, col, row);
+        if (xy.x() < kBorder || xy.y() < kBorder ||
+            xy.x() >= kOddWidth - kBorder || xy.y() >= kOddHeight - kBorder) {
+          visible = false;
+          break;
+        }
+      }
+      if (!visible) {
+        continue;
+      }
+      ++num_visible;
+      const float gt_depth = plane.Depth(0, col, row);
+      if (std::abs(depth - gt_depth) < 0.02 * gt_depth) {
+        ++num_inliers;
+      }
+    }
+  }
+  ASSERT_GT(num_visible, 250u);
+  EXPECT_GT(static_cast<double>(num_inliers) / num_visible, 0.90);
+}
+
+TEST(PatchMatchMetal, FlatTextureZeroVariance) {
+  if (!HasMetalDevice()) {
+    GTEST_SKIP() << "No Metal device available";
+  }
+
+  SyntheticPlane plane;
+  TestProblem test_problem(plane);
+  for (auto& image : test_problem.images) {
+    Bitmap flat(image.GetWidth(), image.GetHeight(), /*as_rgb=*/false);
+    flat.Fill(BitmapColor<uint8_t>(128));
+    image.SetBitmap(std::move(flat));
+  }
+
+  PatchMatch patch_match(CreateOptions(), test_problem.problem);
+  patch_match.Run();
+
+  const DepthMap depth_map = patch_match.GetDepthMap();
+  const NormalMap normal_map = patch_match.GetNormalMap();
+  for (size_t row = 0; row < depth_map.GetHeight(); ++row) {
+    for (size_t col = 0; col < depth_map.GetWidth(); ++col) {
+      EXPECT_TRUE(std::isfinite(depth_map.Get(row, col)));
+      for (size_t d = 0; d < 3; ++d) {
+        EXPECT_TRUE(std::isfinite(normal_map.Get(row, col, d)));
+      }
+    }
+  }
+}
+
+TEST(PatchMatchMetal, GeometricConsistencyMissingSourceDepth) {
+  if (!HasMetalDevice()) {
+    GTEST_SKIP() << "No Metal device available";
+  }
+
+  SyntheticPlane plane;
+  TestProblem test_problem(plane);
+
+  PatchMatch photometric(CreateOptions(), test_problem.problem);
+  photometric.Run();
+
+  test_problem.depth_maps.resize(plane.NumCameras());
+  test_problem.normal_maps.resize(plane.NumCameras());
+  for (int i = 1; i < plane.NumCameras(); ++i) {
+    test_problem.depth_maps[i] = plane.CreateDepthMap(i);
+  }
+  // Zero out top half of source depth map 1 to verify finite fallback &
+  // intact lower-half geometric consistency.
+  for (int row = 0; row < kHeight / 2; ++row) {
+    for (int col = 0; col < kWidth; ++col) {
+      test_problem.depth_maps[1].Set(row, col, 0.0f);
+    }
+  }
+  test_problem.depth_maps[0] = photometric.GetDepthMap();
+  test_problem.normal_maps[0] = photometric.GetNormalMap();
+  test_problem.problem.depth_maps = &test_problem.depth_maps;
+  test_problem.problem.normal_maps = &test_problem.normal_maps;
+
+  PatchMatchOptions options = CreateOptions();
+  options.geom_consistency = true;
+  options.filter = true;
+  PatchMatch geometric(options, test_problem.problem);
+  geometric.Run();
+
+  const DepthMap depth_map = geometric.GetDepthMap();
+  const NormalMap normal_map = geometric.GetNormalMap();
+  size_t num_lower_visible = 0;
+  size_t num_lower_accurate = 0;
+  for (int row = 0; row < kHeight; ++row) {
+    for (int col = 0; col < kWidth; ++col) {
+      const float depth = depth_map.Get(row, col);
+      EXPECT_TRUE(std::isfinite(depth));
+      for (size_t d = 0; d < 3; ++d) {
+        EXPECT_TRUE(std::isfinite(normal_map.Get(row, col, d)));
+      }
+      if (row >= kHeight / 2 + 12 && IsVisible(plane, col, row)) {
+        ++num_lower_visible;
+        const float gt_depth = plane.Depth(0, col, row);
+        if (depth > 0 && std::abs(depth - gt_depth) < 0.02 * gt_depth) {
+          ++num_lower_accurate;
+        }
+      }
+    }
+  }
+  ASSERT_GT(num_lower_visible, 1000u);
+  EXPECT_GT(static_cast<double>(num_lower_accurate) / num_lower_visible, 0.90);
+}
+
 TEST(PatchMatchMetal, UnsupportedWindowRadius) {
   if (!HasMetalDevice()) {
     GTEST_SKIP() << "No Metal device available";

@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <stdexcept>
+#if defined(COLMAP_METAL_ENABLED)
+#include <thread>
+#endif
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -326,6 +329,164 @@ TEST(WarpMetal, MatchesCpuForSimpleRadialCamera) {
       }
       CheckBitmapsNear(cpu_image, metal_image, 2);
     }
+  }
+}
+
+TEST(WarpMetal, MatchesCpuForAllAnalyticCameraModels) {
+  auto make_camera = [](const CameraModelId model_id,
+                        const std::vector<double>& extra_params) {
+    Camera cam = Camera::CreateFromModelId(1, model_id, 140.0, 160, 120);
+    const size_t base = cam.params.size() - extra_params.size();
+    for (size_t i = 0; i < extra_params.size(); ++i) {
+      cam.params[base + i] = extra_params[i];
+    }
+    return cam;
+  };
+
+  const std::vector<Camera> source_cameras = {
+      make_camera(CameraModelId::kRadial, {-0.08, 0.02}),
+      make_camera(CameraModelId::kFullOpenCV,
+                  {-0.08, 0.015, 0.001, -0.001, -0.005, 0.02, -0.004, 0.001}),
+      make_camera(CameraModelId::kSimpleFisheye, {}),
+      make_camera(CameraModelId::kFisheye, {}),
+      make_camera(CameraModelId::kSimpleRadialFisheye, {-0.05}),
+      make_camera(CameraModelId::kRadialFisheye, {-0.05, 0.01}),
+      make_camera(CameraModelId::kOpenCVFisheye, {-0.04, 0.01, -0.002, 0.001}),
+      make_camera(CameraModelId::kThinPrismFisheye,
+                  {-0.04, 0.01, 0.001, -0.001, 0.002, -0.001, 0.001, -0.001}),
+      make_camera(CameraModelId::kRadTanThinPrismFisheye,
+                  {-0.04,
+                   0.01,
+                   0.0,
+                   0.0,
+                   0.0,
+                   0.0,
+                   0.001,
+                   -0.001,
+                   0.001,
+                   -0.001,
+                   0.0,
+                   0.0}),
+  };
+
+  const Camera base_target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 112.0, 128, 96);
+
+  for (const bool as_rgb : {false, true}) {
+    const Bitmap source_image = GenerateRandomBitmap(160, 120, as_rgb);
+    for (const Camera& source_camera : source_cameras) {
+      for (const auto& [target_width, target_height] :
+           std::vector<std::pair<size_t, size_t>>{
+               {128, 96}, {64, 48}, {128, 48}, {64, 96}}) {
+        Camera target_camera = base_target_camera;
+        target_camera.Rescale(target_width, target_height);
+
+        const WarpImageOptions options;
+        Bitmap cpu_image;
+        WarpImageBetweenCameras(
+            options, source_camera, target_camera, source_image, &cpu_image);
+
+        Bitmap metal_image;
+        if (!internal::WarpImageBetweenCamerasMetal(options,
+                                                    source_camera,
+                                                    target_camera,
+                                                    source_image,
+                                                    &metal_image)) {
+          GTEST_SKIP() << "Metal image warping is unavailable";
+        }
+        CheckBitmapsNear(cpu_image, metal_image, 2);
+      }
+    }
+  }
+}
+
+TEST(WarpMetal, NearestNeighborAndOutOfBounds) {
+  Camera source_camera =
+      Camera::CreateFromModelId(1, CameraModelId::kOpenCV, 140, 160, 120);
+  source_camera.params[4] = -0.12;
+  source_camera.params[5] = 0.02;
+  Camera target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 112, 128, 96);
+  // Shift principal point heavily so many pixels map out of bounds.
+  target_camera.SetPrincipalPointX(10.0);
+  target_camera.SetPrincipalPointY(-15.0);
+
+  for (const bool as_rgb : {false, true}) {
+    const Bitmap source_image = GenerateRandomBitmap(160, 120, as_rgb);
+    WarpImageOptions options;
+    options.interpolation = WarpImageOptions::Interpolation::kNearestNeighbor;
+
+    Bitmap cpu_image;
+    WarpImageBetweenCameras(
+        options, source_camera, target_camera, source_image, &cpu_image);
+
+    Bitmap metal_image;
+    if (!internal::WarpImageBetweenCamerasMetal(options,
+                                                source_camera,
+                                                target_camera,
+                                                source_image,
+                                                &metal_image)) {
+      GTEST_SKIP() << "Metal image warping is unavailable";
+    }
+    CheckBitmapsNear(cpu_image, metal_image, 2);
+    // Out-of-bounds pixels in shifted region should be zeroed out.
+    const auto border_pixel = metal_image.GetPixel(127, 95);
+    ASSERT_TRUE(border_pixel.has_value());
+    EXPECT_EQ(*border_pixel, BitmapColor<uint8_t>(0));
+  }
+}
+
+TEST(WarpMetal, ConcurrentExecutionSlots) {
+  constexpr int kNumThreads = 4;
+  std::vector<Bitmap> sources;
+  std::vector<Camera> source_cameras;
+  std::vector<Camera> target_cameras;
+  std::vector<Bitmap> expected(kNumThreads);
+  std::vector<Bitmap> actual(kNumThreads);
+  std::vector<bool> ran(kNumThreads, false);
+
+  for (int i = 0; i < kNumThreads; ++i) {
+    const bool as_rgb = (i % 2) == 0;
+    sources.push_back(GenerateRandomBitmap(160, 120, as_rgb));
+    Camera src = Camera::CreateFromModelId(
+        i + 1, CameraModelId::kOpenCV, 130.0 + i * 5.0, 160, 120);
+    src.params[4] = -0.06;
+    source_cameras.push_back(src);
+
+    Camera tgt = Camera::CreateFromModelId(
+        10 + i, CameraModelId::kPinhole, 110, 128, 96);
+    if (i >= 2) {
+      tgt.Rescale(64, 48);
+    }
+    target_cameras.push_back(tgt);
+
+    WarpImageBetweenCameras(WarpImageOptions(),
+                            source_cameras[i],
+                            target_cameras[i],
+                            sources[i],
+                            &expected[i]);
+  }
+
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      ran[i] = internal::WarpImageBetweenCamerasMetal(WarpImageOptions(),
+                                                      source_cameras[i],
+                                                      target_cameras[i],
+                                                      sources[i],
+                                                      &actual[i]);
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  for (int i = 0; i < kNumThreads; ++i) {
+    if (!ran[i]) {
+      GTEST_SKIP() << "Metal image warping is unavailable";
+    }
+    CheckBitmapsNear(expected[i], actual[i], 2);
   }
 }
 #endif

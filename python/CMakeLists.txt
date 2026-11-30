@@ -125,6 +125,32 @@ endif()
 
 install(TARGETS _core LIBRARY DESTINATION pycolmap)
 
+if(APPLE AND METAL_ENABLED)
+    foreach(_metallib sift.metallib image_warp.metallib)
+        set(_metallib_path "")
+        foreach(_dir lib bin)
+            if(EXISTS "${COLMAP_PACKAGE_PREFIX_DIR}/${_dir}/${_metallib}")
+                set(_metallib_path
+                    "${COLMAP_PACKAGE_PREFIX_DIR}/${_dir}/${_metallib}")
+                break()
+            endif()
+        endforeach()
+        if(_metallib_path)
+            install(FILES "${_metallib_path}" DESTINATION pycolmap)
+            add_custom_command(
+                TARGET _core POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${_metallib_path}" "$<TARGET_FILE_DIR:_core>/${_metallib}"
+                COMMENT "Copying ${_metallib} next to _core"
+            )
+        else()
+            message(FATAL_ERROR
+                "METAL_ENABLED is ON but ${_metallib} was not found in "
+                "${COLMAP_PACKAGE_PREFIX_DIR}/lib or /bin")
+        endif()
+    endforeach()
+endif()
+
 if(GENERATE_STUBS AND UNIX)
     message(STATUS "Enabling stubs generation")
     set(STUBGEN_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/_core")

@@ -254,18 +254,55 @@ if(CUDA_ENABLED)
     )
 endif()
 
-# Compile the embedded PatchMatch shader source at runtime. The existing
-# SIFT and image warp backends continue to build their offline metallibs.
+# Compile the PatchMatch Metal shader offline to .metallib and embed its bytes
+# into colmap_mvs_metal. The existing SIFT and image warp backends continue to
+# build and install their standalone metallibs.
 if(METAL_MVS_ENABLED)
-    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/patch_match_metal.metal
-         COLMAP_METAL_SHADER_SOURCE)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                 ${CMAKE_CURRENT_SOURCE_DIR}/patch_match_metal.metal)
-    set(COLMAP_METAL_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    configure_file(
-        ${CMAKE_CURRENT_SOURCE_DIR}/patch_match_metal_source.h.in
-        ${COLMAP_METAL_GENERATED_DIR}/colmap/mvs/patch_match_metal_source.h
-        @ONLY)
+    set(PATCH_MATCH_METAL_SHADER
+        "${CMAKE_CURRENT_SOURCE_DIR}/patch_match_metal.metal")
+    set(PATCH_MATCH_METAL_AIR
+        "${CMAKE_CURRENT_BINARY_DIR}/patch_match_metal.air")
+    set(PATCH_MATCH_METALLIB
+        "${CMAKE_CURRENT_BINARY_DIR}/patch_match_metal.metallib")
+    set(PATCH_MATCH_METAL_LIB_CC
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/patch_match_metal_library.cc")
+
+    set(PATCH_MATCH_METAL_FLAGS -fno-fast-math)
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+        list(APPEND PATCH_MATCH_METAL_FLAGS
+             "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
+
+    add_custom_command(
+        OUTPUT ${PATCH_MATCH_METAL_AIR}
+        COMMAND xcrun -sdk macosx metal
+            ${PATCH_MATCH_METAL_FLAGS}
+            -c ${PATCH_MATCH_METAL_SHADER}
+            -o ${PATCH_MATCH_METAL_AIR}
+        DEPENDS ${PATCH_MATCH_METAL_SHADER}
+        COMMENT "Compiling Metal PatchMatch shader"
+    )
+    add_custom_command(
+        OUTPUT ${PATCH_MATCH_METALLIB}
+        COMMAND xcrun -sdk macosx metallib
+            ${PATCH_MATCH_METAL_AIR}
+            -o ${PATCH_MATCH_METALLIB}
+        DEPENDS ${PATCH_MATCH_METAL_AIR}
+        COMMENT "Linking Metal PatchMatch library"
+    )
+    add_custom_command(
+        OUTPUT ${PATCH_MATCH_METAL_LIB_CC}
+        COMMAND ${CMAKE_COMMAND}
+            -DINPUT_FILE=${PATCH_MATCH_METALLIB}
+            -DOUTPUT_FILE=${PATCH_MATCH_METAL_LIB_CC}
+            -DNAMESPACE=colmap::mvs
+            -DSYMBOL=kPatchMatchMetalLibraryData
+            -P ${PROJECT_SOURCE_DIR}/cmake/EmbedBinary.cmake
+        DEPENDS
+            ${PATCH_MATCH_METALLIB}
+            ${PROJECT_SOURCE_DIR}/cmake/EmbedBinary.cmake
+        COMMENT "Embedding Metal PatchMatch library"
+    )
 
     COLMAP_ADD_LIBRARY(
         NAME colmap_mvs_metal
@@ -273,13 +310,12 @@ if(METAL_MVS_ENABLED)
             patch_match.h patch_match.cc
             patch_match_metal.h patch_match_metal.mm
             patch_match_metal.metal
+            ${PATCH_MATCH_METAL_LIB_CC}
         PUBLIC_LINK_LIBS
             colmap_mvs
             "-framework Metal"
             "-framework Foundation"
     )
-    target_include_directories(colmap_mvs_metal
-        PRIVATE ${COLMAP_METAL_GENERATED_DIR})
     target_compile_options(colmap_mvs_metal
         PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
     set_source_files_properties(patch_match_metal.metal

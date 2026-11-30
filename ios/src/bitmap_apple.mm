@@ -593,11 +593,10 @@ std::optional<std::string> Bitmap::ExifCameraModel() const {
     return std::nullopt;
   }
   float focal_length = 0.0f;
-  const bool has_focal =
-      (GetMetaData("Exif:FocalLengthIn35mmFilm", "float", &focal_length) &&
-       std::isfinite(focal_length) && focal_length > 0.0f) ||
-      (GetMetaData("Exif:FocalLength", "float", &focal_length) &&
-       std::isfinite(focal_length) && focal_length > 0.0f);
+  const bool has_focal = (GetMetaData("Exif:FocalLengthIn35mmFilm", "float", &focal_length) &&
+                          std::isfinite(focal_length) && focal_length > 0.0f) ||
+                         (GetMetaData("Exif:FocalLength", "float", &focal_length) &&
+                          std::isfinite(focal_length) && focal_length > 0.0f);
   if (!has_focal) {
     return std::nullopt;
   }
@@ -718,16 +717,15 @@ bool Bitmap::Read(const std::filesystem::path& path,
                              alpha_info == kCGImageAlphaNoneSkipLast ||
                              alpha_info == kCGImageAlphaNoneSkipFirst;
       CFHandle<CGColorSpaceRef> colorspace(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
-      CFHandle<CGContextRef> context(
-          CGBitmapContextCreate(rgba.data(),
-                                w,
-                                h,
-                                8,
-                                static_cast<size_t>(w) * 4,
-                                colorspace.Get(),
-                                kCGBitmapByteOrder32Big |
-                                    (is_opaque ? kCGImageAlphaNoneSkipLast
-                                               : kCGImageAlphaPremultipliedLast)));
+      CFHandle<CGContextRef> context(CGBitmapContextCreate(
+          rgba.data(),
+          w,
+          h,
+          8,
+          static_cast<size_t>(w) * 4,
+          colorspace.Get(),
+          kCGBitmapByteOrder32Big |
+              (is_opaque ? kCGImageAlphaNoneSkipLast : kCGImageAlphaPremultipliedLast)));
       if (!context.Get()) return false;
       CGContextSetBlendMode(context.Get(), kCGBlendModeCopy);
       CGContextSetInterpolationQuality(context.Get(), kCGInterpolationNone);
@@ -780,8 +778,8 @@ bool Bitmap::Read(const std::filesystem::path& path,
           if (as_rgb) {
             std::copy_n(color, 3, result.data_.begin() + pixel * 3);
           } else {
-            result.data_[pixel] = static_cast<uint8_t>(
-                .2126f * color[0] + .7152f * color[1] + .0722f * color[2] + .5f);
+            result.data_[pixel] = static_cast<uint8_t>(.2126f * color[0] + .7152f * color[1] +
+                                                       .0722f * color[2] + .5f);
           }
         }
       }

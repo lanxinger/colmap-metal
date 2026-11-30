@@ -86,9 +86,8 @@ struct ResizeImageParameters {
 static_assert(sizeof(ResizeImageParameters) == 5 * sizeof(uint32_t));
 
 const char* ErrorDescription(NSError* error) {
-  return error != nil && error.localizedDescription != nil
-             ? error.localizedDescription.UTF8String
-             : "unknown error";
+  return error != nil && error.localizedDescription != nil ? error.localizedDescription.UTF8String
+                                                           : "unknown error";
 }
 
 bool CheckedMultiplySize(size_t a, size_t b, size_t* out) {
@@ -113,8 +112,8 @@ NSArray<NSString*>* MetalLibraryCandidatePaths() {
   Dl_info image_info;
   if (dladdr(reinterpret_cast<const void*>(&MetalLibraryCandidatePaths), &image_info) != 0 &&
       image_info.dli_fname != nullptr) {
-    NSString* image_path = [[NSString stringWithUTF8String:image_info.dli_fname]
-        stringByResolvingSymlinksInPath];
+    NSString* image_path =
+        [[NSString stringWithUTF8String:image_info.dli_fname] stringByResolvingSymlinksInPath];
     NSString* image_dir = [image_path stringByDeletingLastPathComponent];
     AddMetalLibraryCandidate(paths,
                              [image_dir stringByAppendingPathComponent:@"image_warp.metallib"]);
@@ -152,13 +151,12 @@ std::string RemapCacheKey(const Camera& source_camera, const Camera& scaled_targ
 }
 
 bool AllFiniteParams(const std::vector<double>& params) {
-  return std::all_of(
-      params.begin(), params.end(), [](double v) { return std::isfinite(v); });
+  return std::all_of(params.begin(), params.end(), [](double v) { return std::isfinite(v); });
 }
 
 bool TryBuildAnalyticToPinholeParams(const Camera& source_camera,
-                                    const Camera& target_camera,
-                                    AnalyticToPinholeParameters* out) {
+                                     const Camera& target_camera,
+                                     AnalyticToPinholeParameters* out) {
   if (!AllFiniteParams(source_camera.params) || !AllFiniteParams(target_camera.params)) {
     return false;
   }
@@ -297,8 +295,8 @@ void Dispatch2D(id<MTLComputeCommandEncoder> encoder,
   const NSUInteger block_h = std::min<NSUInteger>(
       16, std::max<NSUInteger>(1, pipeline.maxTotalThreadsPerThreadgroup / block_w));
   const MTLSize group_size = MTLSizeMake(block_w, block_h, 1);
-  const MTLSize grid_size = MTLSizeMake(
-      (width + block_w - 1) / block_w, (height + block_h - 1) / block_h, 1);
+  const MTLSize grid_size =
+      MTLSizeMake((width + block_w - 1) / block_w, (height + block_h - 1) / block_h, 1);
   [encoder setComputePipelineState:pipeline];
   [encoder dispatchThreadgroups:grid_size threadsPerThreadgroup:group_size];
 }
@@ -388,20 +386,16 @@ class MetalImageWarper {
             const Bitmap& source_image,
             Bitmap* target_image) {
     @autoreleasepool {
-      constexpr size_t kMaxInt =
-          static_cast<size_t>(std::numeric_limits<int>::max());
+      constexpr size_t kMaxInt = static_cast<size_t>(std::numeric_limits<int>::max());
       const int channels_int = source_image.Channels();
       if ((channels_int != 1 && channels_int != 3) ||
           options.interpolation != WarpImageOptions::Interpolation::kBilinear ||
           !(options.direct_warp_min_scale >= 0.0) || source_camera.width == 0 ||
-          source_camera.height == 0 || target_camera.width == 0 ||
-          target_camera.height == 0 ||
+          source_camera.height == 0 || target_camera.width == 0 || target_camera.height == 0 ||
           !ExistsCameraModelWithId(source_camera.model_id) ||
           !ExistsCameraModelWithId(target_camera.model_id) ||
-          source_camera.params.size() !=
-              CameraModelNumParams(source_camera.model_id) ||
-          target_camera.params.size() !=
-              CameraModelNumParams(target_camera.model_id) ||
+          source_camera.params.size() != CameraModelNumParams(source_camera.model_id) ||
+          target_camera.params.size() != CameraModelNumParams(target_camera.model_id) ||
           source_camera.width > kMaxInt || source_camera.height > kMaxInt ||
           target_camera.width > kMaxInt || target_camera.height > kMaxInt) {
         return false;
@@ -413,11 +407,10 @@ class MetalImageWarper {
       const bool warp_directly =
           (target_camera.width == source_camera.width &&
            target_camera.height == source_camera.height) ||
-          std::min(static_cast<double>(target_camera.width) /
-                       static_cast<double>(source_camera.width),
-                   static_cast<double>(target_camera.height) /
-                       static_cast<double>(source_camera.height)) >=
-              options.direct_warp_min_scale;
+          std::min(
+              static_cast<double>(target_camera.width) / static_cast<double>(source_camera.width),
+              static_cast<double>(target_camera.height) /
+                  static_cast<double>(source_camera.height)) >= options.direct_warp_min_scale;
 
       Camera warp_target_camera = target_camera;
       if (!warp_directly) {
@@ -429,21 +422,18 @@ class MetalImageWarper {
       size_t target_pixel_count = 0;
       size_t target_num_bytes = 0;
       const size_t channels = static_cast<size_t>(channels_int);
-      if (!CheckedMultiplySize(warp_target_camera.width,
-                               warp_target_camera.height,
-                               &warp_pixel_count) ||
-          !CheckedMultiplySize(
-              warp_pixel_count, channels, &warp_output_num_bytes) ||
-          !CheckedMultiplySize(
-              target_camera.width, target_camera.height, &target_pixel_count) ||
+      if (!CheckedMultiplySize(
+              warp_target_camera.width, warp_target_camera.height, &warp_pixel_count) ||
+          !CheckedMultiplySize(warp_pixel_count, channels, &warp_output_num_bytes) ||
+          !CheckedMultiplySize(target_camera.width, target_camera.height, &target_pixel_count) ||
           !CheckedMultiplySize(target_pixel_count, channels, &target_num_bytes) ||
           warp_output_num_bytes > kMaxInt || target_num_bytes > kMaxInt) {
         return false;
       }
 
       AnalyticToPinholeParameters analytic_params{};
-      const bool project_on_gpu = TryBuildAnalyticToPinholeParams(
-          source_camera, warp_target_camera, &analytic_params);
+      const bool project_on_gpu =
+          TryBuildAnalyticToPinholeParams(source_camera, warp_target_camera, &analytic_params);
       std::shared_ptr<CachedRemap> remap;
       if (!project_on_gpu) {
         remap = GetOrCreateRemap(source_camera, warp_target_camera);
@@ -454,26 +444,23 @@ class MetalImageWarper {
 
       const bool do_horiz = target_camera.width < warp_target_camera.width;
       const bool do_vert = target_camera.height < warp_target_camera.height;
-      const bool resize_with_metal =
-          !warp_directly && !MetalResizeDisabled() &&
-          target_camera.width <= warp_target_camera.width &&
-          target_camera.height <= warp_target_camera.height &&
-          (do_horiz || do_vert);
+      const bool resize_with_metal = !warp_directly && !MetalResizeDisabled() &&
+                                     target_camera.width <= warp_target_camera.width &&
+                                     target_camera.height <= warp_target_camera.height &&
+                                     (do_horiz || do_vert);
 
       std::shared_ptr<CachedWeights> horiz_weights;
       std::shared_ptr<CachedWeights> vert_weights;
       size_t resize_intermediate_num_bytes = 0;
       if (resize_with_metal) {
         if (do_horiz) {
-          horiz_weights = GetOrCreateWeights(
-              warp_target_camera.width, target_camera.width);
+          horiz_weights = GetOrCreateWeights(warp_target_camera.width, target_camera.width);
           if (!horiz_weights) {
             return false;
           }
         }
         if (do_vert) {
-          vert_weights = GetOrCreateWeights(
-              warp_target_camera.height, target_camera.height);
+          vert_weights = GetOrCreateWeights(warp_target_camera.height, target_camera.height);
           if (!vert_weights) {
             return false;
           }
@@ -481,29 +468,24 @@ class MetalImageWarper {
         if (do_horiz && do_vert) {
           size_t intermediate_pixels = 0;
           size_t intermediate_elements = 0;
-          if (!CheckedMultiplySize(target_camera.width,
-                                   warp_target_camera.height,
-                                   &intermediate_pixels) ||
+          if (!CheckedMultiplySize(
+                  target_camera.width, warp_target_camera.height, &intermediate_pixels) ||
+              !CheckedMultiplySize(intermediate_pixels, channels, &intermediate_elements) ||
               !CheckedMultiplySize(
-                  intermediate_pixels, channels, &intermediate_elements) ||
-              !CheckedMultiplySize(intermediate_elements,
-                                   sizeof(float),
-                                   &resize_intermediate_num_bytes)) {
+                  intermediate_elements, sizeof(float), &resize_intermediate_num_bytes)) {
             return false;
           }
         }
       }
 
-      Bitmap result(static_cast<int>(warp_directly || resize_with_metal
-                                         ? target_camera.width
-                                         : warp_target_camera.width),
-                    static_cast<int>(warp_directly || resize_with_metal
-                                         ? target_camera.height
-                                         : warp_target_camera.height),
-                    source_image.IsRGB());
+      Bitmap result(
+          static_cast<int>(warp_directly || resize_with_metal ? target_camera.width
+                                                              : warp_target_camera.width),
+          static_cast<int>(warp_directly || resize_with_metal ? target_camera.height
+                                                              : warp_target_camera.height),
+          source_image.IsRGB());
       const size_t source_num_bytes = source_image.NumBytes();
-      const PipelineSet& pipelines =
-          channels == 1 ? pipelines_1ch_ : pipelines_3ch_;
+      const PipelineSet& pipelines = channels == 1 ? pipelines_1ch_ : pipelines_3ch_;
 
       Timer gpu_timer;
       {
@@ -520,13 +502,11 @@ class MetalImageWarper {
           return false;
         }
 
-        std::memcpy(slot.input_buffer.contents,
-                    source_image.RowMajorData().data(),
-                    source_num_bytes);
+        std::memcpy(
+            slot.input_buffer.contents, source_image.RowMajorData().data(), source_num_bytes);
 
         id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
-        id<MTLComputeCommandEncoder> encoder =
-            [command_buffer computeCommandEncoder];
+        id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
         if (!command_buffer || !encoder) {
           return false;
         }
@@ -546,9 +526,7 @@ class MetalImageWarper {
           [encoder setBuffer:slot.input_buffer offset:0 atIndex:0];
           [encoder setBuffer:warp_dest_buffer offset:0 atIndex:1];
           [encoder setBytes:&params length:sizeof(params) atIndex:2];
-          [encoder setBytes:&analytic_params
-                     length:sizeof(analytic_params)
-                    atIndex:3];
+          [encoder setBytes:&analytic_params length:sizeof(analytic_params) atIndex:3];
         } else {
           warp_pipeline = pipelines.warp_bilinear;
           [encoder setBuffer:slot.input_buffer offset:0 atIndex:0];
@@ -556,10 +534,7 @@ class MetalImageWarper {
           [encoder setBuffer:warp_dest_buffer offset:0 atIndex:2];
           [encoder setBytes:&params length:sizeof(params) atIndex:3];
         }
-        Dispatch2D(encoder,
-                   warp_pipeline,
-                   warp_target_camera.width,
-                   warp_target_camera.height);
+        Dispatch2D(encoder, warp_pipeline, warp_target_camera.width, warp_target_camera.height);
 
         if (resize_with_metal) {
           if (do_horiz && do_vert) {
@@ -571,32 +546,19 @@ class MetalImageWarper {
                 static_cast<uint32_t>(horiz_weights->radius),
             };
             [encoder setBuffer:slot.warp_private_buffer offset:0 atIndex:0];
-            [encoder setBuffer:slot.resize_intermediate_buffer
-                        offset:0
-                       atIndex:1];
+            [encoder setBuffer:slot.resize_intermediate_buffer offset:0 atIndex:1];
             [encoder setBuffer:horiz_weights->buffer offset:0 atIndex:2];
-            [encoder setBytes:&horizontal_params
-                       length:sizeof(horizontal_params)
-                      atIndex:3];
-            Dispatch2D(encoder,
-                       pipelines.resize_horiz,
-                       target_camera.width,
-                       warp_target_camera.height);
+            [encoder setBytes:&horizontal_params length:sizeof(horizontal_params) atIndex:3];
+            Dispatch2D(
+                encoder, pipelines.resize_horiz, target_camera.width, warp_target_camera.height);
 
             ResizeImageParameters vertical_params = horizontal_params;
             vertical_params.radius = static_cast<uint32_t>(vert_weights->radius);
-            [encoder setBuffer:slot.resize_intermediate_buffer
-                        offset:0
-                       atIndex:0];
+            [encoder setBuffer:slot.resize_intermediate_buffer offset:0 atIndex:0];
             [encoder setBuffer:slot.resize_output_buffer offset:0 atIndex:1];
             [encoder setBuffer:vert_weights->buffer offset:0 atIndex:2];
-            [encoder setBytes:&vertical_params
-                       length:sizeof(vertical_params)
-                      atIndex:3];
-            Dispatch2D(encoder,
-                       pipelines.resize_vert,
-                       target_camera.width,
-                       target_camera.height);
+            [encoder setBytes:&vertical_params length:sizeof(vertical_params) atIndex:3];
+            Dispatch2D(encoder, pipelines.resize_vert, target_camera.width, target_camera.height);
           } else if (do_horiz) {
             const ResizeImageParameters horizontal_params = {
                 static_cast<uint32_t>(warp_target_camera.width),
@@ -608,9 +570,7 @@ class MetalImageWarper {
             [encoder setBuffer:slot.warp_private_buffer offset:0 atIndex:0];
             [encoder setBuffer:slot.resize_output_buffer offset:0 atIndex:1];
             [encoder setBuffer:horiz_weights->buffer offset:0 atIndex:2];
-            [encoder setBytes:&horizontal_params
-                       length:sizeof(horizontal_params)
-                      atIndex:3];
+            [encoder setBytes:&horizontal_params length:sizeof(horizontal_params) atIndex:3];
             Dispatch2D(encoder,
                        pipelines.resize_horiz_uchar,
                        target_camera.width,
@@ -626,9 +586,7 @@ class MetalImageWarper {
             [encoder setBuffer:slot.warp_private_buffer offset:0 atIndex:0];
             [encoder setBuffer:slot.resize_output_buffer offset:0 atIndex:1];
             [encoder setBuffer:vert_weights->buffer offset:0 atIndex:2];
-            [encoder setBytes:&vertical_params
-                       length:sizeof(vertical_params)
-                      atIndex:3];
+            [encoder setBytes:&vertical_params length:sizeof(vertical_params) atIndex:3];
             Dispatch2D(encoder,
                        pipelines.resize_vert_from_uchar,
                        target_camera.width,
@@ -640,22 +598,18 @@ class MetalImageWarper {
         [command_buffer commit];
         [command_buffer waitUntilCompleted];
         if (command_buffer.status != MTLCommandBufferStatusCompleted) {
-          LOG(ERROR) << "Metal image warp failed: "
-                     << ErrorDescription(command_buffer.error);
+          LOG(ERROR) << "Metal image warp failed: " << ErrorDescription(command_buffer.error);
           return false;
         }
 
         const id<MTLBuffer> result_buffer =
             resize_with_metal ? slot.resize_output_buffer : slot.output_buffer;
-        std::memcpy(
-            result.RowMajorData().data(), result_buffer.contents, result.NumBytes());
+        std::memcpy(result.RowMajorData().data(), result_buffer.contents, result.NumBytes());
       }
 
       VLOG(1) << "METAL_WARP width=" << warp_target_camera.width
-              << " height=" << warp_target_camera.height
-              << " channels=" << channels
-              << " warp_directly=" << warp_directly
-              << " resize_on_gpu=" << resize_with_metal
+              << " height=" << warp_target_camera.height << " channels=" << channels
+              << " warp_directly=" << warp_directly << " resize_on_gpu=" << resize_with_metal
               << " projection_on_gpu=" << project_on_gpu
               << " dispatch_and_copy_s=" << gpu_timer.ElapsedSeconds();
 
@@ -674,8 +628,7 @@ class MetalImageWarper {
    public:
     explicit SlotLease(MetalImageWarper* owner) : owner_(owner) {
       std::unique_lock<std::mutex> lock(owner_->pool_mutex_);
-      owner_->pool_cv_.wait(
-          lock, [this]() { return !owner_->free_slots_.empty(); });
+      owner_->pool_cv_.wait(lock, [this]() { return !owner_->free_slots_.empty(); });
       index_ = owner_->free_slots_.back();
       owner_->free_slots_.pop_back();
     }
@@ -701,15 +654,14 @@ class MetalImageWarper {
                                               constantValues:constants
                                                        error:&error];
     if (!function) {
-      LOG(ERROR) << "Metal function " << name.UTF8String
-                 << " missing: " << ErrorDescription(error);
+      LOG(ERROR) << "Metal function " << name.UTF8String << " missing: " << ErrorDescription(error);
       return false;
     }
-    id<MTLComputePipelineState> pipeline =
-        [device_ newComputePipelineStateWithFunction:function error:&error];
+    id<MTLComputePipelineState> pipeline = [device_ newComputePipelineStateWithFunction:function
+                                                                                  error:&error];
     if (!pipeline) {
-      LOG(ERROR) << "Failed to create Metal pipeline " << name.UTF8String
-                 << ": " << ErrorDescription(error);
+      LOG(ERROR) << "Failed to create Metal pipeline " << name.UTF8String << ": "
+                 << ErrorDescription(error);
       return false;
     }
     *out = pipeline;
@@ -717,23 +669,16 @@ class MetalImageWarper {
   }
 
   bool CreatePipelineSet(uint32_t channels, PipelineSet* set) {
-    MTLFunctionConstantValues* constants =
-        [[MTLFunctionConstantValues alloc] init];
+    MTLFunctionConstantValues* constants = [[MTLFunctionConstantValues alloc] init];
     [constants setConstantValue:&channels type:MTLDataTypeUInt atIndex:0];
     return CreatePipeline(@"warpImageBilinear", constants, &set->warp_bilinear) &&
-           CreatePipeline(@"warpImageAnalyticToPinhole",
-                          constants,
-                          &set->warp_analytic) &&
+           CreatePipeline(@"warpImageAnalyticToPinhole", constants, &set->warp_analytic) &&
+           CreatePipeline(@"resizeTriangleHorizontal", constants, &set->resize_horiz) &&
            CreatePipeline(
-               @"resizeTriangleHorizontal", constants, &set->resize_horiz) &&
-           CreatePipeline(@"resizeTriangleHorizontalToUchar",
-                          constants,
-                          &set->resize_horiz_uchar) &&
+               @"resizeTriangleHorizontalToUchar", constants, &set->resize_horiz_uchar) &&
+           CreatePipeline(@"resizeTriangleVertical", constants, &set->resize_vert) &&
            CreatePipeline(
-               @"resizeTriangleVertical", constants, &set->resize_vert) &&
-           CreatePipeline(@"resizeTriangleVerticalFromUchar",
-                          constants,
-                          &set->resize_vert_from_uchar);
+               @"resizeTriangleVerticalFromUchar", constants, &set->resize_vert_from_uchar);
   }
 
   bool Initialize() {
@@ -754,8 +699,7 @@ class MetalImageWarper {
           if (![file_manager fileExistsAtPath:library_path]) {
             continue;
           }
-          library_ = [device_ newLibraryWithURL:[NSURL fileURLWithPath:library_path]
-                                          error:&error];
+          library_ = [device_ newLibraryWithURL:[NSURL fileURLWithPath:library_path] error:&error];
           if (library_) {
             break;
           }
@@ -764,13 +708,11 @@ class MetalImageWarper {
           library_ = [device_ newDefaultLibrary];
         }
         if (!library_) {
-          LOG(ERROR) << "Failed to load Metal image warp library: "
-                     << ErrorDescription(error);
+          LOG(ERROR) << "Failed to load Metal image warp library: " << ErrorDescription(error);
           return;
         }
 
-        if (!CreatePipelineSet(1, &pipelines_1ch_) ||
-            !CreatePipelineSet(3, &pipelines_3ch_)) {
+        if (!CreatePipelineSet(1, &pipelines_1ch_) || !CreatePipelineSet(3, &pipelines_3ch_)) {
           return;
         }
         initialized_ = true;
@@ -796,8 +738,7 @@ class MetalImageWarper {
     build_timer.Start();
     size_t pixel_count = 0;
     size_t num_bytes = 0;
-    if (!CheckedMultiplySize(
-            warp_target_camera.width, warp_target_camera.height, &pixel_count) ||
+    if (!CheckedMultiplySize(warp_target_camera.width, warp_target_camera.height, &pixel_count) ||
         !CheckedMultiplySize(pixel_count, sizeof(SourceCoordinate), &num_bytes)) {
       return nullptr;
     }
@@ -815,12 +756,10 @@ class MetalImageWarper {
       for (size_t x = 0; x < warp_target_camera.width; ++x) {
         image_point.x() = static_cast<double>(x) + 0.5;
         SourceCoordinate& coordinate = coordinates[y * warp_target_camera.width + x];
-        const std::optional<Eigen::Vector2d> cam_point =
-            warp_target_camera.CamFromImg(image_point);
+        const std::optional<Eigen::Vector2d> cam_point = warp_target_camera.CamFromImg(image_point);
         const std::optional<Eigen::Vector2d> source_point =
             cam_point ? source_camera.ImgFromCam(cam_point->homogeneous()) : std::nullopt;
-        if (source_point && std::isfinite(source_point->x()) &&
-            std::isfinite(source_point->y())) {
+        if (source_point && std::isfinite(source_point->x()) && std::isfinite(source_point->y())) {
           coordinate.x = static_cast<float>(source_point->x() - 0.5);
           coordinate.y = static_cast<float>(source_point->y() - 0.5);
         } else {
@@ -844,13 +783,10 @@ class MetalImageWarper {
         }
       }
       entry->last_used = ++cache_tick_;
-      while (!remap_cache_.empty() &&
-             (remap_cache_.size() >= kMaxRemapCacheEntries ||
-              remap_cache_bytes_ + num_bytes > kMaxRemapCacheBytes)) {
+      while (!remap_cache_.empty() && (remap_cache_.size() >= kMaxRemapCacheEntries ||
+                                       remap_cache_bytes_ + num_bytes > kMaxRemapCacheBytes)) {
         const auto oldest = std::min_element(
-            remap_cache_.begin(),
-            remap_cache_.end(),
-            [](const auto& lhs, const auto& rhs) {
+            remap_cache_.begin(), remap_cache_.end(), [](const auto& lhs, const auto& rhs) {
               return lhs->last_used < rhs->last_used;
             });
         remap_cache_bytes_ -= (*oldest)->num_bytes;
@@ -871,8 +807,7 @@ class MetalImageWarper {
     {
       std::lock_guard<std::mutex> lock(weight_cache_mutex_);
       for (const auto& entry : weight_cache_) {
-        if (entry->source_length == source_length &&
-            entry->target_length == target_length) {
+        if (entry->source_length == source_length && entry->target_length == target_length) {
           entry->last_used = ++weight_cache_tick_;
           return entry;
         }
@@ -885,8 +820,7 @@ class MetalImageWarper {
       return nullptr;
     }
 
-    const float scale =
-        static_cast<float>(source_length) / static_cast<float>(target_length);
+    const float scale = static_cast<float>(source_length) / static_cast<float>(target_length);
     const size_t radius = static_cast<size_t>(std::ceil(scale));
     const size_t tap_count = 2 * radius + 1;
     size_t weight_count = 0;
@@ -912,8 +846,7 @@ class MetalImageWarper {
       float weight_sum = 0.0f;
       for (size_t tap_idx = 0; tap_idx < tap_count; ++tap_idx) {
         const int tap = static_cast<int>(tap_idx) - static_cast<int>(radius);
-        const float dist =
-            std::abs((static_cast<float>(tap) - (source_fraction - 0.5f)) / scale);
+        const float dist = std::abs((static_cast<float>(tap) - (source_fraction - 0.5f)) / scale);
         const float w = std::max(0.0f, 1.0f - dist);
         row[tap_idx] = w;
         weight_sum += w;
@@ -937,8 +870,7 @@ class MetalImageWarper {
 
     std::lock_guard<std::mutex> lock(weight_cache_mutex_);
     for (const auto& existing : weight_cache_) {
-      if (existing->source_length == source_length &&
-          existing->target_length == target_length) {
+      if (existing->source_length == source_length && existing->target_length == target_length) {
         existing->last_used = ++weight_cache_tick_;
         return existing;
       }
@@ -946,9 +878,7 @@ class MetalImageWarper {
     entry->last_used = ++weight_cache_tick_;
     if (weight_cache_.size() >= kMaxWeightCacheEntries) {
       const auto oldest = std::min_element(
-          weight_cache_.begin(),
-          weight_cache_.end(),
-          [](const auto& lhs, const auto& rhs) {
+          weight_cache_.begin(), weight_cache_.end(), [](const auto& lhs, const auto& rhs) {
             return lhs->last_used < rhs->last_used;
           });
       weight_cache_.erase(oldest);
@@ -964,8 +894,7 @@ class MetalImageWarper {
     if (*capacity >= required_bytes) {
       return true;
     }
-    id<MTLBuffer> new_buffer = [device_ newBufferWithLength:required_bytes
-                                                    options:options];
+    id<MTLBuffer> new_buffer = [device_ newBufferWithLength:required_bytes options:options];
     if (!new_buffer) {
       *buffer = nil;
       *capacity = 0;
@@ -1054,12 +983,9 @@ bool WarpImageBetweenCamerasMetal(const WarpImageOptions& options,
       target_image == nullptr) {
     return false;
   }
-  return ImageWarper().Warp(
-      options, source_camera, target_camera, source_image, target_image);
+  return ImageWarper().Warp(options, source_camera, target_camera, source_image, target_image);
 }
 
-void ClearMetalWarpCache() {
-  ImageWarper().ClearCache();
-}
+void ClearMetalWarpCache() { ImageWarper().ClearCache(); }
 
 }  // namespace colmap::internal

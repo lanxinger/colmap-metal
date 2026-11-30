@@ -48,10 +48,9 @@ fetch_archive glog-0.7.1.tar.gz \
 fetch_archive ceres-2.2.0.tar.gz \
   12efacfadbfdc1bbfa203c236e96f4d3c210bed96994288b3ff0c8e7c6f350d4 \
   https://github.com/ceres-solver/ceres-solver/archive/refs/tags/2.2.0.tar.gz
-fetch_archive poselib-fa7280fee27f97aff31ae7f98bab7f583fac7d08.zip \
-  5408d4ae8ce367cb2f076bc6c5f0f6f78abd3573d2c015304b04e46f23455f5b \
-  https://github.com/PoseLib/PoseLib/archive/fa7280fee27f97aff31ae7f98bab7f583fac7d08.zip \
-  "$repo_dir/build-metal-ba-benchmark/_deps/poselib-subbuild/poselib-populate-prefix/src/fa7280fee27f97aff31ae7f98bab7f583fac7d08.zip"
+fetch_archive poselib-1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b.zip \
+  ee46322581c7901fe24e91434eeec27163f820d481cba5faa43d37651fabc8e8 \
+  https://github.com/PoseLib/PoseLib/archive/1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b.zip
 
 for dependency in eigen-3.4.0 glog-0.7.1 ceres-solver-2.2.0; do
   if [[ ! -d "$sources/$dependency" ]]; then
@@ -60,9 +59,9 @@ for dependency in eigen-3.4.0 glog-0.7.1 ceres-solver-2.2.0; do
     tar -xzf "$downloads/$archive" -C "$sources"
   fi
 done
-poselib_source="$sources/PoseLib-fa7280fee27f97aff31ae7f98bab7f583fac7d08"
+poselib_source="$sources/PoseLib-1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b"
 if [[ ! -d "$poselib_source" ]]; then
-  (cd "$sources" && cmake -E tar xf "$downloads/poselib-fa7280fee27f97aff31ae7f98bab7f583fac7d08.zip")
+  (cd "$sources" && cmake -E tar xf "$downloads/poselib-1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b.zip")
 fi
 
 if [[ ! -f "$common_prefix/share/eigen3/cmake/Eigen3Config.cmake" ]]; then
@@ -134,7 +133,7 @@ DEPLOYMENT_TARGET=$deployment_target
 Eigen=3.4.0
 EigenLicenseGuard=EIGEN_MPL2_ONLY
 glog=0.7.1 (static, gflags/unwind disabled)
-Ceres=2.2.0 (static, EigenSparse/AccelerateSparse, no SuiteSparse/Metis/LAPACK/CUDA)
-PoseLib=fa7280fee27f97aff31ae7f98bab7f583fac7d08
+Ceres=2.2.0 (static, EigenSparse/AccelerateSparse/LAPACK/SchurSpecializations, no SuiteSparse/Metis/CUDA)
+PoseLib=1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b
 EOF
 echo "Dependencies ready: $prefix"

@@ -18,7 +18,8 @@ bool WarpImageBetweenCamerasMetal(const WarpImageOptions& options,
                                   const Bitmap& source_image,
                                   Bitmap* target_image);
 
-// Releases cached remaps and GPU staging buffers held by the Metal image warper.
+// Releases cached remaps and GPU staging buffers held by the Metal image
+// warper.
 void ClearMetalWarpCache();
 
 }  // namespace colmap::internal

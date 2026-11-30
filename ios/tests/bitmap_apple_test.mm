@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -298,8 +299,7 @@ void RotationAndResizing() {
   stripe.Rescale(2, 1, Bitmap::RescaleFilter::kBox);
   Require(stripe.RowMajorData() == std::vector<uint8_t>({128, 128}),
           "Box reduction integrates pixel areas");
-  for (const auto filter : {Bitmap::RescaleFilter::kBilinear,
-                            Bitmap::RescaleFilter::kBox}) {
+  for (const auto filter : {Bitmap::RescaleFilter::kBilinear, Bitmap::RescaleFilter::kBox}) {
     Bitmap constant(13, 9, true);
     constant.Fill(Color(30, 90, 170));
     constant.Rescale(4, 6, filter);
@@ -381,16 +381,110 @@ void FailurePaths() {
   Require(bitmap.RowMajorData() == original, "Oversized read is transactional");
 }
 
+void CropColormapAndExifEdgeCases() {
+  // Bitmap::Crop on RGB & grayscale images.
+  Bitmap rgb(5, 4, true);
+  for (int y = 0; y < 4; ++y) {
+    for (int x = 0; x < 5; ++x) {
+      rgb.SetPixel(x, y, Color(x * 10, y * 20, x + y));
+    }
+  }
+  Bitmap full_noop = rgb.Clone();
+  full_noop.Crop(0, 0, 5, 4);
+  Require(full_noop.RowMajorData() == rgb.RowMajorData(), "Full-image crop is a no-op");
+
+  Bitmap cropped = rgb.Clone();
+  cropped.Crop(1, 1, 3, 2);
+  Require(cropped.Width() == 3 && cropped.Height() == 2 && cropped.IsRGB(),
+          "Cropped RGB dimensions");
+  for (int y = 0; y < 2; ++y) {
+    for (int x = 0; x < 3; ++x) {
+      Require(cropped.GetPixel(x, y).value() == Color((x + 1) * 10, (y + 1) * 20, x + y + 2),
+              "Cropped RGB pixel accuracy");
+    }
+  }
+
+  Bitmap grey(4, 3, false);
+  for (int y = 0; y < 3; ++y) {
+    for (int x = 0; x < 4; ++x) {
+      grey.SetPixel(x, y, Color(y * 10 + x));
+    }
+  }
+  grey.Crop(2, 1, 2, 2);
+  Require(grey.RowMajorData() == std::vector<uint8_t>({12, 13, 22, 23}),
+          "Cropped gray pixel accuracy");
+
+  int crop_exceptions = 0;
+  for (const auto& [l, t, w, h] :
+       std::vector<std::array<int, 4>>{{-1, 0, 1, 1}, {0, 0, 0, 1}, {1, 1, 2, 2}}) {
+    try {
+      grey.Crop(l, t, w, h);
+    } catch (const std::invalid_argument&) {
+      ++crop_exceptions;
+    }
+  }
+  Require(crop_exceptions == 3, "Invalid crop bounds throw");
+
+  // JetColormap::ToBitmapColor sanity checks.
+  const Color c0 = colmap::JetColormap::ToBitmapColor(0.0f);
+  const Color c5 = colmap::JetColormap::ToBitmapColor(0.5f);
+  const Color c1 = colmap::JetColormap::ToBitmapColor(1.0f);
+  Require(c0.r == 0 && c0.b > 120, "JetColormap 0.0f blue");
+  Require(c5.g == 255, "JetColormap 0.5f max green");
+  Require(c1.r > 120 && c1.b == 0, "JetColormap 1.0f red");
+
+  // Bitmap::ExifCameraModel non-positive / NaN focal length rejection & fallback.
+  for (const float bad_focal : {0.0f, -5.0f, std::numeric_limits<float>::quiet_NaN()}) {
+    Bitmap meta(10, 8, false);
+    meta.SetMetaData("Make", "Apple");
+    meta.SetMetaData("Model", "Cam");
+    meta.SetMetaData("Exif:FocalLengthIn35mmFilm", "float", &bad_focal);
+    Require(!meta.ExifCameraModel().has_value(),
+            "ExifCameraModel rejects non-positive/NaN focal length without fallback");
+
+    const float valid_focal = 24.0f;
+    meta.SetMetaData("Exif:FocalLength", "float", &valid_focal);
+    Require(meta.ExifCameraModel() == "Apple-Cam-24.000000-10x8",
+            "ExifCameraModel falls back to positive Exif:FocalLength");
+  }
+
+  // Bitmap::Rescale TapSpan path on RGB gradients (enlargement and reduction).
+  for (const auto filter : {Bitmap::RescaleFilter::kBilinear, Bitmap::RescaleFilter::kBox}) {
+    Bitmap grad(4, 3, true);
+    for (int y = 0; y < 3; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        grad.SetPixel(x, y, Color(x * 70, y * 100, 30 + x * 20));
+      }
+    }
+    Bitmap enlarged = grad.Clone();
+    enlarged.Rescale(9, 7, filter);
+    Require(enlarged.Width() == 9 && enlarged.Height() == 7, "Enlarged RGB dimensions");
+    Require(enlarged.GetPixel(8, 6)->r > enlarged.GetPixel(0, 0)->r,
+            "Enlarged RGB gradient monotonicity X");
+    Require(enlarged.GetPixel(8, 6)->g > enlarged.GetPixel(0, 0)->g,
+            "Enlarged RGB gradient monotonicity Y");
+
+    Bitmap reduced = enlarged.Clone();
+    reduced.Rescale(5, 4, filter);
+    Require(reduced.Width() == 5 && reduced.Height() == 4, "Reduced RGB dimensions");
+    Require(reduced.GetPixel(4, 3)->r > reduced.GetPixel(0, 0)->r,
+            "Reduced RGB gradient monotonicity X");
+    Require(reduced.GetPixel(4, 3)->g > reduced.GetPixel(0, 0)->g,
+            "Reduced RGB gradient monotonicity Y");
+  }
+}
+
 }  // namespace
 
 int main() {
   @autoreleasepool {
-    const std::array<std::pair<const char*, void (*)()>, 5> tests = {{
+    const std::array<std::pair<const char*, void (*)()>, 6> tests = {{
         {"encoded EXIF portrait", EncodedExifPortrait},
         {"color space and gray conversion", ColorsAndLinearization},
         {"metadata, clone, JPEG round trip", MetadataAndCopies},
         {"rotation and resize coordinates", RotationAndResizing},
         {"recoverable failure paths", FailurePaths},
+        {"crop, colormap, and EXIF edge cases", CropColormapAndExifEdgeCases},
     }};
     int failed = 0;
     for (const auto& [name, test] : tests) {

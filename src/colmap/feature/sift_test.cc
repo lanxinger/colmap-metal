@@ -229,6 +229,76 @@ TEST(ExtractSiftFeaturesGPU, Nominal) {
 }
 
 #if defined(COLMAP_METAL_ENABLED)
+TEST(ExtractSiftFeaturesGPU, UprightAndMaxNumFeatures) {
+  RunGpuTest([] {
+    const Bitmap bitmap = CreateImageWithSquare(256);
+
+    FeatureExtractionOptions upright_options(FeatureExtractorType::SIFT);
+    upright_options.use_gpu = true;
+    upright_options.sift->upright = true;
+    auto upright_extractor = CreateSiftFeatureExtractor(upright_options);
+
+    FeatureKeypoints upright_keypoints;
+    FeatureDescriptors upright_descriptors;
+    EXPECT_TRUE(upright_extractor->Extract(
+        bitmap, &upright_keypoints, &upright_descriptors));
+    EXPECT_GE(upright_keypoints.size(), 8);
+    ValidateKeypoints(upright_keypoints, bitmap);
+    ValidateDescriptorNorms(upright_descriptors, 4.0f);
+    for (const auto& kp : upright_keypoints) {
+      EXPECT_LT(std::abs(kp.ComputeOrientation()), 1e-3f);
+    }
+
+    FeatureExtractionOptions capped_options(FeatureExtractorType::SIFT);
+    capped_options.use_gpu = true;
+    capped_options.sift->max_num_features = 5;
+    auto capped_extractor = CreateSiftFeatureExtractor(capped_options);
+
+    FeatureKeypoints capped_keypoints;
+    FeatureDescriptors capped_descriptors;
+    EXPECT_TRUE(capped_extractor->Extract(
+        bitmap, &capped_keypoints, &capped_descriptors));
+    EXPECT_GT(capped_keypoints.size(), 0u);
+    EXPECT_LE(capped_keypoints.size(),
+              static_cast<size_t>(capped_options.sift->max_num_features *
+                                  capped_options.sift->max_num_orientations));
+    EXPECT_EQ(capped_descriptors.data.rows(),
+              static_cast<Eigen::Index>(capped_keypoints.size()));
+    ValidateKeypoints(capped_keypoints, bitmap);
+    ValidateDescriptorNorms(capped_descriptors, 4.0f);
+
+    capped_options.sift->upright = true;
+    auto capped_upright_extractor = CreateSiftFeatureExtractor(capped_options);
+    EXPECT_TRUE(capped_upright_extractor->Extract(
+        bitmap, &capped_keypoints, &capped_descriptors));
+    EXPECT_GT(capped_keypoints.size(), 0u);
+    EXPECT_LE(capped_keypoints.size(),
+              static_cast<size_t>(capped_options.sift->max_num_features));
+    EXPECT_EQ(capped_descriptors.data.rows(),
+              static_cast<Eigen::Index>(capped_keypoints.size()));
+  });
+}
+
+TEST(ExtractSiftFeaturesGPU, FirstOctaveZero) {
+  RunGpuTest([] {
+    const Bitmap bitmap = CreateImageWithSquare(256);
+
+    FeatureExtractionOptions options(FeatureExtractorType::SIFT);
+    options.use_gpu = true;
+    options.sift->first_octave = 0;
+    auto extractor = CreateSiftFeatureExtractor(options);
+
+    FeatureKeypoints keypoints;
+    FeatureDescriptors descriptors;
+    EXPECT_TRUE(extractor->Extract(bitmap, &keypoints, &descriptors));
+    EXPECT_GE(keypoints.size(), 6u);
+    ValidateKeypoints(keypoints, bitmap);
+    ValidateDescriptorNorms(descriptors, 4.0f);
+  });
+}
+#endif
+
+#if defined(COLMAP_METAL_ENABLED)
 Bitmap CreateImageWithRectangle(const int width, const int height) {
   Bitmap bitmap(width, height, false);
   bitmap.Fill(BitmapColor<uint8_t>(0, 0, 0));
@@ -1907,6 +1977,66 @@ TEST(MatchGuidedSiftFeaturesGPU, RejectsNonFiniteGeometry) {
 
     matcher->MatchGuided(4.0, image1, image2, &two_view_geometry);
     EXPECT_TRUE(two_view_geometry.inlier_matches.empty());
+  });
+}
+
+TEST(MatchSiftFeaturesGPU, LargeBatchSimdgroupMatchesCpu) {
+  RunGpuTest([] {
+    SetPRNGSeed(42);
+    Camera camera = Camera::CreateFromModelId(
+        1, CameraModelId::kSimplePinhole, 100.0, 200, 200);
+    for (const auto& [n1, n2] :
+         std::vector<std::pair<int, int>>{{64, 64}, {45, 53}}) {
+      // CreateRandomFeatureDescriptors reseeds the PRNG, so generate one
+      // combined pool to avoid duplicate rows between desc1 and desc2.
+      const FeatureDescriptors pool = CreateRandomFeatureDescriptors(n1 + n2);
+      FeatureDescriptors desc1(FeatureExtractorType::SIFT,
+                               pool.data.topRows(n1));
+      FeatureDescriptors desc2(FeatureExtractorType::SIFT,
+                               pool.data.bottomRows(n2));
+      // Plant exact matches at permuted indices so both ratio and distance
+      // tests trigger deterministically across SIMD-group tiles.
+      const int num_planted = std::min(n1, n2) / 2;
+      for (int i = 0; i < num_planted; ++i) {
+        const int target_idx = n2 - 1 - ((i * 7) % num_planted);
+        desc2.data.row(target_idx) = desc1.data.row(i);
+      }
+
+      const FeatureMatcher::Image image1 = {
+          /*image_id=*/static_cast<image_t>(100 + n1),
+          /*camera=*/&camera,
+          std::make_shared<FeatureKeypoints>(n1),
+          std::make_shared<FeatureDescriptors>(desc1)};
+      const FeatureMatcher::Image image2 = {
+          /*image_id=*/static_cast<image_t>(200 + n2),
+          /*camera=*/&camera,
+          std::make_shared<FeatureKeypoints>(n2),
+          std::make_shared<FeatureDescriptors>(desc2)};
+
+      for (const bool cross_check : {true, false}) {
+        FeatureDescriptorIndexCacheHelper index_cache_helper({image1, image2});
+        FeatureMatchingOptions cpu_options(FeatureMatcherType::SIFT_BRUTEFORCE);
+        cpu_options.use_gpu = false;
+        cpu_options.max_num_matches = 1000;
+        cpu_options.sift->cross_check = cross_check;
+        cpu_options.sift->cpu_descriptor_index_cache =
+            &index_cache_helper.index_cache;
+        FeatureMatches cpu_matches;
+        THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(cpu_options))
+            ->Match(image1, image2, &cpu_matches);
+
+        FeatureMatchingOptions gpu_options(FeatureMatcherType::SIFT_BRUTEFORCE);
+        gpu_options.use_gpu = true;
+        gpu_options.max_num_matches = 1000;
+        gpu_options.sift->cross_check = cross_check;
+        FeatureMatches gpu_matches;
+        THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(gpu_options))
+            ->Match(image1, image2, &gpu_matches);
+
+        EXPECT_GE(cpu_matches.size(), static_cast<size_t>(num_planted));
+        EXPECT_EQ(gpu_matches, cpu_matches);
+      }
+    }
   });
 }
 #endif

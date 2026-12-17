@@ -144,6 +144,12 @@ execute_process(COMMAND git -C "${COLMAP_ROOT}" show -s --format=%cs HEAD
                 OUTPUT_VARIABLE GIT_COMMIT_DATE OUTPUT_STRIP_TRAILING_WHITESPACE)
 configure_file("${COLMAP_ROOT}/src/colmap/util/version.cc.in"
                "${CMAKE_CURRENT_BINARY_DIR}/generated/version.cc")
+set(CASPAR_CONFIG_ENABLED_DEFINE "/* #undef CASPAR_ENABLED */")
+set(CASPAR_CONFIG_USE_DOUBLE_DEFINE "/* #undef CASPAR_USE_DOUBLE */")
+configure_file(
+  "${COLMAP_ROOT}/src/colmap/util/caspar_config.h.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/include/colmap/util/caspar_config.h"
+  @ONLY)
 
 add_library(colmap_sparse STATIC
   ${colmap_sources}
@@ -163,7 +169,8 @@ set_target_properties(colmap_sparse PROPERTIES
 # bitcode emitted by INTERPROCEDURAL_OPTIMIZATION / ThinLTO.
 target_include_directories(colmap_sparse
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
-  PRIVATE "${COLMAP_ROOT}/src"
+  PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/include"
+          "${COLMAP_ROOT}/src"
           "${COLMAP_ROOT}/src/thirdparty/SiftMetal"
           "${COLMAP_ROOT}/src/thirdparty/SiftMetal/include"
 )
@@ -247,7 +254,8 @@ if(COLMAP_IOS_BUILD_TESTS)
     target_compile_options(bitmap_apple_test PRIVATE -fobjc-arc)
     target_compile_definitions(bitmap_apple_test PRIVATE
       GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7)
-    target_include_directories(bitmap_apple_test PRIVATE "${COLMAP_ROOT}/src")
+    target_include_directories(bitmap_apple_test PRIVATE
+      "${CMAKE_CURRENT_BINARY_DIR}/generated/include" "${COLMAP_ROOT}/src")
     target_link_libraries(bitmap_apple_test PRIVATE colmap_sparse Eigen3::Eigen
                           glog::glog Ceres::ceres)
     add_test(NAME bitmap_apple_test COMMAND bitmap_apple_test)
@@ -260,6 +268,7 @@ if(COLMAP_IOS_BUILD_TESTS)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/pose_refinement_test.cc")
     add_executable(pose_refinement_test tests/pose_refinement_test.cc)
     target_include_directories(pose_refinement_test PRIVATE
+      "${CMAKE_CURRENT_BINARY_DIR}/generated/include"
       "${COLMAP_ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_include_directories(pose_refinement_test SYSTEM PRIVATE "${boost_include}")
     target_compile_definitions(pose_refinement_test PRIVATE
@@ -271,6 +280,7 @@ if(COLMAP_IOS_BUILD_TESTS)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/known_pose_reconstruction_test.cc")
     add_executable(known_pose_reconstruction_test tests/known_pose_reconstruction_test.cc)
     target_include_directories(known_pose_reconstruction_test PRIVATE
+      "${CMAKE_CURRENT_BINARY_DIR}/generated/include"
       "${COLMAP_ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_include_directories(known_pose_reconstruction_test SYSTEM PRIVATE "${boost_include}")
     target_compile_definitions(known_pose_reconstruction_test PRIVATE

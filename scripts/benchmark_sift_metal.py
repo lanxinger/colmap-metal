@@ -75,7 +75,7 @@ def parse_args() -> argparse.Namespace:
         "--single-camera",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Pass ImageReader.single_camera to feature_extractor",
+        help="Pass ImageReader.camera_mode SINGLE to feature_extractor",
     )
     return parser.parse_args()
 
@@ -336,7 +336,7 @@ def main() -> int:
         "1",
     ]
     if args.single_camera:
-        feature_command.extend(["--ImageReader.single_camera", "1"])
+        feature_command.extend(["--ImageReader.camera_mode", "SINGLE"])
     extraction = run_command("feature_extractor", feature_command, repo_root)
 
     backup_database(before / "database.db", after / "database.db")

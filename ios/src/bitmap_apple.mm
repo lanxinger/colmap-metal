@@ -567,7 +567,6 @@ Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
 }
 
 void Bitmap::Fill(const BitmapColor<uint8_t>& color) {
-  if (IsEmpty()) return;
   CheckStorage(*this);
   if (IsGrey()) {
     std::fill(data_.begin(), data_.end(), color.r);
@@ -586,24 +585,46 @@ std::optional<int> Bitmap::ExifOrientation() const {
   return std::nullopt;
 }
 
-std::optional<std::string> Bitmap::ExifCameraModel() const {
-  const auto make = GetMetaData("Make");
-  const auto model = GetMetaData("Model");
-  if (!make || !model) {
-    return std::nullopt;
+bool Bitmap::ExifCameraInfo::operator==(const ExifCameraInfo& other) const {
+  return make == other.make && model == other.model &&
+         focal_length_in_35mm == other.focal_length_in_35mm && focal_length == other.focal_length;
+}
+
+bool Bitmap::ExifCameraInfo::operator!=(const ExifCameraInfo& other) const {
+  return !(*this == other);
+}
+
+Bitmap::ExifCameraInfo Bitmap::GetExifCameraInfo() const {
+  ExifCameraInfo info;
+  info.make = GetMetaData("Make");
+  info.model = GetMetaData("Model");
+  float focal_length_35mm = 0.0f;
+  if (GetMetaData("Exif:FocalLengthIn35mmFilm", "float", &focal_length_35mm) &&
+      std::isfinite(focal_length_35mm) && focal_length_35mm > 0.0f) {
+    info.focal_length_in_35mm = focal_length_35mm;
   }
   float focal_length = 0.0f;
-  const bool has_focal = (GetMetaData("Exif:FocalLengthIn35mmFilm", "float", &focal_length) &&
-                          std::isfinite(focal_length) && focal_length > 0.0f) ||
-                         (GetMetaData("Exif:FocalLength", "float", &focal_length) &&
-                          std::isfinite(focal_length) && focal_length > 0.0f);
-  if (!has_focal) {
+  if (GetMetaData("Exif:FocalLength", "float", &focal_length) && std::isfinite(focal_length) &&
+      focal_length > 0.0f) {
+    info.focal_length = focal_length;
+  }
+  return info;
+}
+
+std::optional<std::string> Bitmap::ExifCameraModel() const {
+  const ExifCameraInfo info = GetExifCameraInfo();
+  if (!info.make || !info.model) {
+    return std::nullopt;
+  }
+  const std::optional<float> focal_length =
+      info.focal_length_in_35mm ? info.focal_length_in_35mm : info.focal_length;
+  if (!focal_length) {
     return std::nullopt;
   }
   std::ostringstream result;
   result.imbue(std::locale::classic());
-  result << *make << '-' << *model << '-' << std::fixed << std::setprecision(6) << focal_length
-         << '-' << width_ << 'x' << height_;
+  result << *info.make << '-' << *info.model << '-' << std::fixed << std::setprecision(6)
+         << *focal_length << '-' << width_ << 'x' << height_;
   return result.str();
 }
 
@@ -797,6 +818,51 @@ bool Bitmap::Read(const std::filesystem::path& path,
   }
 }
 
+bool Bitmap::ReadMetaData(const std::filesystem::path& path) {
+  @autoreleasepool {
+    try {
+      const std::string native_path = path.string();
+      CFHandle<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
+          nullptr, reinterpret_cast<const UInt8*>(native_path.data()), native_path.size(), false));
+      if (!url.Get()) return false;
+      const void* keys[] = {kCGImageSourceShouldCache};
+      const void* values[] = {kCFBooleanFalse};
+      CFHandle<CFDictionaryRef> options(CFDictionaryCreate(nullptr,
+                                                           keys,
+                                                           values,
+                                                           1,
+                                                           &kCFTypeDictionaryKeyCallBacks,
+                                                           &kCFTypeDictionaryValueCallBacks));
+      CFHandle<CGImageSourceRef> source(CGImageSourceCreateWithURL(url.Get(), options.Get()));
+      if (!source.Get() || CGImageSourceGetCount(source.Get()) == 0) return false;
+      CFHandle<CFDictionaryRef> properties(
+          CGImageSourceCopyPropertiesAtIndex(source.Get(), 0, options.Get()));
+      const auto width = NumberValue(DictionaryValue(properties.Get(), kCGImagePropertyPixelWidth));
+      const auto height =
+          NumberValue(DictionaryValue(properties.Get(), kCGImagePropertyPixelHeight));
+      if (!width || !height || *width < 1 || *height < 1 || *width > kMaximumImageDimension ||
+          *height > kMaximumImageDimension || std::floor(*width) != *width ||
+          std::floor(*height) != *height) {
+        return false;
+      }
+      Bitmap result;
+      result.width_ = static_cast<int>(*width);
+      result.height_ = static_cast<int>(*height);
+      result.channels_ = 0;
+      result.linear_colorspace_ = false;
+      result.meta_data_ = std::make_unique<AppleMetaData>();
+      static_cast<AppleMetaData*>(result.meta_data_.get())->source_properties =
+          properties.Release();
+      ImportMetadata(static_cast<AppleMetaData*>(result.meta_data_.get())->source_properties,
+                     result);
+      *this = std::move(result);
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+}
+
 bool Bitmap::Write(const std::filesystem::path& path, const bool delinearize_colorspace) const {
   @autoreleasepool {
     try {
@@ -897,6 +963,7 @@ void Bitmap::Rescale(const int new_width, const int new_height, const RescaleFil
 }
 
 double Bitmap::Thumbnail(const int max_image_size, const RescaleFilter filter) {
+  CheckStorage(*this);
   if (max_image_size <= 0) {
     throw std::invalid_argument("Thumbnail size must be positive");
   }
@@ -909,7 +976,7 @@ double Bitmap::Thumbnail(const int max_image_size, const RescaleFilter filter) {
 }
 
 void Bitmap::Rot90(int k) {
-  if (IsEmpty()) return;
+  if (width_ == 0 && height_ == 0) return;
   CheckStorage(*this);
   k = (k % 4 + 4) % 4;
   if (k == 0) return;
@@ -956,8 +1023,8 @@ void Bitmap::Crop(const int left, const int top, const int width, const int heig
 Bitmap Bitmap::Clone() const { return *this; }
 
 Bitmap Bitmap::CloneAsGrey() const {
-  if (IsEmpty() || IsGrey()) return Clone();
   CheckStorage(*this);
+  if (IsGrey()) return Clone();
   Bitmap result(width_, height_, false, linear_colorspace_);
   for (size_t pixel = 0; pixel < result.data_.size(); ++pixel) {
     result.data_[pixel] =
@@ -969,8 +1036,8 @@ Bitmap Bitmap::CloneAsGrey() const {
 }
 
 Bitmap Bitmap::CloneAsRGB() const {
-  if (IsEmpty() || IsRGB()) return Clone();
   CheckStorage(*this);
+  if (IsRGB()) return Clone();
   Bitmap result(width_, height_, true, linear_colorspace_);
   for (size_t pixel = 0; pixel < data_.size(); ++pixel) {
     std::fill_n(result.data_.begin() + pixel * 3, 3, data_[pixel]);

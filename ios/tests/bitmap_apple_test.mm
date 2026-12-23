@@ -474,17 +474,116 @@ void CropColormapAndExifEdgeCases() {
   }
 }
 
+void ExifCameraInfoAndReadMetaData() {
+  Bitmap bitmap(100, 80, true);
+  const Bitmap::ExifCameraInfo empty_info = bitmap.GetExifCameraInfo();
+  Require(!empty_info.make && !empty_info.model && !empty_info.focal_length_in_35mm &&
+              !empty_info.focal_length,
+          "Empty ExifCameraInfo");
+
+  bitmap.SetMetaData("Make", "Canon");
+  const float zero = 0.0f;
+  const float neg = -5.0f;
+  bitmap.SetMetaData("Exif:FocalLengthIn35mmFilm", "float", &zero);
+  bitmap.SetMetaData("Exif:FocalLength", "float", &neg);
+  const Bitmap::ExifCameraInfo partial_info = bitmap.GetExifCameraInfo();
+  Require(partial_info.make == "Canon" && !partial_info.model &&
+              !partial_info.focal_length_in_35mm && !partial_info.focal_length,
+          "Partial ExifCameraInfo filters non-positive focals");
+
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  bitmap.SetMetaData("Exif:FocalLengthIn35mmFilm", "float", &inf);
+  bitmap.SetMetaData("Exif:FocalLength", "float", &nan);
+  const Bitmap::ExifCameraInfo non_finite_info = bitmap.GetExifCameraInfo();
+  Require(!non_finite_info.focal_length_in_35mm && !non_finite_info.focal_length,
+          "ExifCameraInfo filters non-finite focals");
+
+  bitmap.SetMetaData("Model", "EOS 5D");
+  const float f35 = 50.0f;
+  const float fmm = 35.0f;
+  bitmap.SetMetaData("Exif:FocalLengthIn35mmFilm", "float", &f35);
+  bitmap.SetMetaData("Exif:FocalLength", "float", &fmm);
+  const Bitmap::ExifCameraInfo full_info = bitmap.GetExifCameraInfo();
+  Require(full_info.make == "Canon" && full_info.model == "EOS 5D" &&
+              full_info.focal_length_in_35mm == 50.0f && full_info.focal_length == 35.0f,
+          "Full ExifCameraInfo");
+  Require(full_info == bitmap.GetExifCameraInfo() && full_info != partial_info,
+          "ExifCameraInfo equality operators");
+
+  TestDirectory directory;
+  const auto jpg_path = directory.path / "exif.jpg";
+  Bitmap src(20, 10, true);
+  src.Fill(Color(42, 84, 126));
+  src.SetMetaData("Make", "Canon");
+  src.SetMetaData("Model", "EOS 5D");
+  src.SetMetaData("Exif:FocalLengthIn35mmFilm", "float", &f35);
+  Require(src.Write(jpg_path), "Write EXIF JPEG for ReadMetaData");
+
+  Bitmap meta_bitmap(4, 4, true);
+  Require(meta_bitmap.ReadMetaData(jpg_path), "ReadMetaData succeeds on valid JPEG");
+  Require(meta_bitmap.IsEmpty() && meta_bitmap.Channels() == 0,
+          "ReadMetaData clears pixel buffer");
+  Require(meta_bitmap.Width() == 20 && meta_bitmap.Height() == 10,
+          "ReadMetaData preserves image dimensions");
+  Require(meta_bitmap.ExifCameraModel() == "Canon-EOS 5D-50.000000-20x10",
+          "ReadMetaData populates ExifCameraModel");
+  const Bitmap::ExifCameraInfo read_info = meta_bitmap.GetExifCameraInfo();
+  Require(read_info.make == "Canon" && read_info.model == "EOS 5D" &&
+              read_info.focal_length_in_35mm == 50.0f,
+          "ReadMetaData populates ExifCameraInfo");
+
+  Bitmap copied_ctor(meta_bitmap);
+  Require(copied_ctor.IsEmpty() &&
+              copied_ctor.ExifCameraModel() == "Canon-EOS 5D-50.000000-20x10",
+          "Copy constructor preserves metadata-only bitmap");
+  Bitmap copied_assign;
+  copied_assign = meta_bitmap;
+  Require(copied_assign.IsEmpty() &&
+              copied_assign.ExifCameraModel() == "Canon-EOS 5D-50.000000-20x10",
+          "Copy assignment preserves metadata-only bitmap");
+
+  Require(!meta_bitmap.Write(directory.path / "out.png"), "Write returns false on metadata-only");
+  int meta_exceptions = 0;
+  for (const auto& action : std::vector<std::function<void()>>{
+           [&] { meta_bitmap.Fill(Color(0)); },
+           [&] { meta_bitmap.Rescale(10, 5); },
+           [&] { meta_bitmap.Crop(0, 0, 10, 5); },
+           [&] { meta_bitmap.Thumbnail(100); },
+           [&] { meta_bitmap.Rot90(1); },
+           [&] { (void)meta_bitmap.CloneAsGrey(); },
+           [&] { (void)meta_bitmap.CloneAsRGB(); },
+       }) {
+    try {
+      action();
+    } catch (const std::invalid_argument&) {
+      ++meta_exceptions;
+    }
+  }
+  Require(meta_exceptions == 7, "Pixel-consuming ops throw on metadata-only bitmap");
+
+  const auto invalid_path = directory.path / "invalid.jpg";
+  std::ofstream(invalid_path) << "not an image";
+  for (const auto& bad_path : {directory.path / "missing.jpg", invalid_path}) {
+    Require(!meta_bitmap.ReadMetaData(bad_path), "ReadMetaData fails on missing/invalid file");
+    Require(meta_bitmap.Width() == 20 && meta_bitmap.Height() == 10 &&
+                meta_bitmap.ExifCameraModel() == "Canon-EOS 5D-50.000000-20x10",
+            "Failed ReadMetaData leaves bitmap unchanged");
+  }
+}
+
 }  // namespace
 
 int main() {
   @autoreleasepool {
-    const std::array<std::pair<const char*, void (*)()>, 6> tests = {{
+    const std::array<std::pair<const char*, void (*)()>, 7> tests = {{
         {"encoded EXIF portrait", EncodedExifPortrait},
         {"color space and gray conversion", ColorsAndLinearization},
         {"metadata, clone, JPEG round trip", MetadataAndCopies},
         {"rotation and resize coordinates", RotationAndResizing},
         {"recoverable failure paths", FailurePaths},
         {"crop, colormap, and EXIF edge cases", CropColormapAndExifEdgeCases},
+        {"EXIF camera info and ReadMetaData", ExifCameraInfoAndReadMetaData},
     }};
     int failed = 0;
     for (const auto& [name, test] : tests) {

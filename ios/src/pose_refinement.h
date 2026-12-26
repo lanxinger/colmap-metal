@@ -37,4 +37,17 @@ void RefineKnownPoses(
     int num_threads,
     const std::function<bool()>& check_if_stopped);
 
+// Hybrid rough-pose refinement (e.g. seeded from VGGT-mu). Triangulates with
+// generous reprojection error under rough poses, runs iterative Huber BA with
+// optional intrinsics refinement and outlier filtering, drops unsupported
+// cameras, and finishes with a least-squares BA fixing TWO_CAMS_FROM_WORLD.
+std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
+    const std::shared_ptr<colmap::Database>& database,
+    const std::filesystem::path& image_path,
+    const std::vector<colmap::image_t>& image_ids,
+    const std::vector<colmap::Rigid3d>& initial_cam_from_world,
+    const cm_sparse_rough_pose_options& options,
+    int num_threads,
+    const std::function<bool()>& check_if_stopped);
+
 }  // namespace colmap_sparse

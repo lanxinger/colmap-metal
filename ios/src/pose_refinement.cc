@@ -373,11 +373,13 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
     const std::filesystem::path& image_path,
     const std::vector<colmap::image_t>& image_ids,
     const std::vector<colmap::Rigid3d>& initial_cam_from_world,
+    const std::vector<bool>& pose_valid,
     const cm_sparse_rough_pose_options& options,
     int num_threads,
     const std::function<bool()>& check_if_stopped) {
   Check(database && image_ids.size() >= 3 &&
-            image_ids.size() == initial_cam_from_world.size(),
+            image_ids.size() == initial_cam_from_world.size() &&
+            (pose_valid.empty() || pose_valid.size() == image_ids.size()),
         "Rough-pose refinement requires a database and matching input poses");
   const auto check_stop = [&] {
     Check(!check_if_stopped || !check_if_stopped(),
@@ -394,14 +396,21 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
   auto reconstruction = std::make_shared<colmap::Reconstruction>();
   reconstruction->Load(*cache);
 
-  // Register every image present in the database cache with its rough pose.
+  // Register every valid seeded image present in the database cache with its
+  // rough pose. Images marked invalid in pose_valid are left unregistered and
+  // added incrementally after the seed model is triangulated and refined.
   std::vector<colmap::image_t> seeded_ids;
   seeded_ids.reserve(image_ids.size());
   colmap::FlatHashSet<colmap::image_t> seen;
+  bool any_invalid = false;
   for (size_t i = 0; i < image_ids.size(); ++i) {
     check_stop();
     const auto image_id = image_ids[i];
     Check(seen.insert(image_id).second, "Duplicate input image");
+    if (!pose_valid.empty() && !pose_valid[i]) {
+      any_invalid = true;
+      continue;
+    }
     if (!reconstruction->ExistsImage(image_id)) continue;
     const auto& image = reconstruction->Image(image_id);
     reconstruction->Frame(image.FrameId())
@@ -522,6 +531,57 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
                                    tri_opts,
                                    /*normalize_reconstruction=*/false);
   check_stop();
+
+  // Metamer-style incremental registration for photos beyond the rough-pose
+  // seed set, followed by joint global Huber BA over all cameras and points.
+  if (any_invalid) {
+    mapper_opts.abs_pose_refine_focal_length = (options.refine_intrinsics != 0);
+    mapper_opts.abs_pose_refine_extra_params = (options.refine_intrinsics != 0);
+    colmap::IncrementalTriangulator::Options reg_tri_opts;
+    reg_tri_opts.min_angle = options.min_tri_angle_deg;
+    auto ba_local = make_ba(colmap::CeresLossFunctionType::SOFT_L1,
+                            std::min<uint32_t>(25u, options.max_ba_iterations));
+    size_t newly_registered = 0;
+    size_t since_global_ba = 0;
+    while (true) {
+      check_stop();
+      const auto next_image_ids = mapper.FindNextImages(mapper_opts);
+      if (next_image_ids.empty()) break;
+      bool registered_one = false;
+      for (const auto next_id : next_image_ids) {
+        check_stop();
+        if (mapper.RegisterNextImage(mapper_opts, next_id)) {
+          mapper.TriangulateImage(reg_tri_opts, next_id);
+          mapper.IterativeLocalRefinement(
+              2, 0.001, mapper_opts, ba_local, reg_tri_opts, next_id);
+          ++newly_registered;
+          ++since_global_ba;
+          registered_one = true;
+          if (since_global_ba >= 20) {
+            since_global_ba = 0;
+            mapper.IterativeGlobalRefinement(
+                1,
+                0.0005,
+                mapper_opts,
+                ba_huber,
+                reg_tri_opts,
+                /*normalize_reconstruction=*/false);
+          }
+          break;
+        }
+      }
+      if (!registered_one) break;
+    }
+    if (newly_registered > 0) {
+      mapper.IterativeGlobalRefinement(static_cast<int>(options.ba_passes),
+                                       0.0005,
+                                       mapper_opts,
+                                       ba_huber,
+                                       reg_tri_opts,
+                                       /*normalize_reconstruction=*/false);
+      check_stop();
+    }
+  }
 
   // Final pass: filter weak points/cameras and run least-squares BA fixing a
   // two-camera gauge to avoid rank deficiency.

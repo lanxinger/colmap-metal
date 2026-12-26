@@ -227,6 +227,27 @@ CM_SPARSE_API cm_sparse_status cm_sparse_job_create_with_rough_poses(
     char* error_buffer,
     size_t error_capacity);
 
+// Partial rough-pose hybrid SfM (e.g. >100 photos with rough poses on up to
+// 100 keyframes): pose_valid[i] is 1 if poses[i] holds a valid rough pose seed
+// and 0 if image i should be registered incrementally after seeding and
+// refining the valid subset. At least 3 entries must be valid. Invalid entries
+// are ignored in poses[]. Unregistered images without an initial pose receive
+// the identity transform in cm_sparse_job_copy_refined_poses.
+CM_SPARSE_API cm_sparse_status cm_sparse_job_create_with_partial_rough_poses(
+    const cm_sparse_image* images,
+    const cm_sparse_pose* poses,
+    const uint8_t* pose_valid,
+    size_t image_count,
+    const cm_sparse_pair* pairs,
+    size_t pair_count,
+    const cm_sparse_options* options,
+    const cm_sparse_rough_pose_options* rough_options,
+    const char* output_path,
+    const char* metallib_path,
+    cm_sparse_job** job,
+    char* error_buffer,
+    size_t error_capacity);
+
 // Call after a successful known-pose run, before destroying the job. Copies
 // poses in original input order. pose_count must equal the input image count.
 // Returns INVALID_ARGUMENT for a failed/unfinished/ordinary job or wrong count.

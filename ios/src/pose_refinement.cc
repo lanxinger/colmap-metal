@@ -6,10 +6,12 @@
 #include "colmap/math/math.h"
 #include "colmap/scene/database_cache.h"
 #include "colmap/scene/reconstruction_manager.h"
+#include "colmap/sfm/incremental_mapper.h"
 #include "colmap/sfm/observation_manager.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -359,6 +361,226 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineKnownPoses(
   check_stop();
   Check(reconstruction->NumRegImages() == image_ids.size(),
         "Known-pose refinement did not retain every input image");
+  if (!image_path.empty()) {
+    reconstruction->ExtractColorsForAllImages(image_path, num_threads);
+  }
+  check_stop();
+  return reconstruction;
+}
+
+std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
+    const std::shared_ptr<colmap::Database>& database,
+    const std::filesystem::path& image_path,
+    const std::vector<colmap::image_t>& image_ids,
+    const std::vector<colmap::Rigid3d>& initial_cam_from_world,
+    const cm_sparse_rough_pose_options& options,
+    int num_threads,
+    const std::function<bool()>& check_if_stopped) {
+  Check(database && image_ids.size() >= 3 &&
+            image_ids.size() == initial_cam_from_world.size(),
+        "Rough-pose refinement requires a database and matching input poses");
+  const auto check_stop = [&] {
+    Check(!check_if_stopped || !check_if_stopped(),
+          "Rough-pose refinement cancelled");
+  };
+  check_stop();
+
+  colmap::DatabaseCache::Options cache_opts;
+  cache_opts.min_num_matches = 15;
+  cache_opts.load_all_images = false;
+  auto cache = colmap::DatabaseCache::Create(*database, cache_opts);
+  check_stop();
+
+  auto reconstruction = std::make_shared<colmap::Reconstruction>();
+  reconstruction->Load(*cache);
+
+  // Register every image present in the database cache with its rough pose.
+  std::vector<colmap::image_t> seeded_ids;
+  seeded_ids.reserve(image_ids.size());
+  colmap::FlatHashSet<colmap::image_t> seen;
+  for (size_t i = 0; i < image_ids.size(); ++i) {
+    check_stop();
+    const auto image_id = image_ids[i];
+    Check(seen.insert(image_id).second, "Duplicate input image");
+    if (!reconstruction->ExistsImage(image_id)) continue;
+    const auto& image = reconstruction->Image(image_id);
+    reconstruction->Frame(image.FrameId())
+        .SetRigFromWorld(initial_cam_from_world[i]);
+    reconstruction->RegisterFrame(image.FrameId());
+    seeded_ids.push_back(image_id);
+  }
+  Check(seeded_ids.size() >= 3,
+        "Fewer than three images have verified matches for rough-pose SfM");
+
+  colmap::IncrementalMapper mapper(cache);
+  mapper.BeginReconstruction(reconstruction);
+
+  double min_focal = std::numeric_limits<double>::infinity();
+  for (const auto image_id : seeded_ids) {
+    const auto& cam = *reconstruction->Image(image_id).CameraPtr();
+    const double f = std::min(cam.FocalLengthX(), cam.FocalLengthY());
+    if (std::isfinite(f) && f > 1.0) min_focal = std::min(min_focal, f);
+  }
+  // Convert pixel tolerance to an angular threshold in degrees for create/continue.
+  const double initial_angle_deg =
+      std::isfinite(min_focal)
+          ? colmap::RadToDeg(std::atan(options.initial_max_reproj_error / min_focal))
+          : 0.0;
+
+  colmap::IncrementalTriangulator::Options tri_opts;
+  tri_opts.complete_max_reproj_error = options.initial_max_reproj_error;
+  tri_opts.merge_max_reproj_error = options.initial_max_reproj_error;
+  tri_opts.min_angle = options.min_tri_angle_deg;
+  tri_opts.create_max_angle_error =
+      std::max(tri_opts.create_max_angle_error, initial_angle_deg);
+  tri_opts.continue_max_angle_error =
+      std::max(tri_opts.continue_max_angle_error, initial_angle_deg);
+  tri_opts.re_max_angle_error =
+      std::max({tri_opts.re_max_angle_error,
+                tri_opts.create_max_angle_error,
+                tri_opts.continue_max_angle_error});
+
+  // Initial triangulation under rough poses.
+  for (const auto image_id : seeded_ids) {
+    check_stop();
+    mapper.TriangulateImage(tri_opts, image_id);
+  }
+  Check(reconstruction->NumPoints3D() > 0,
+        "Rough-pose triangulation produced no 3D points");
+
+  // Drop cameras without enough BA-eligible (track length >= 3) observations
+  // before bundle adjustment so retained views actually participate in the solve.
+  constexpr size_t kMinTrackLength = 3;
+  auto prune_unsupported = [&]() {
+    std::vector<colmap::frame_t> to_deregister;
+    for (const auto frame_id : reconstruction->RegFrameIds()) {
+      const auto& frame = reconstruction->Frame(frame_id);
+      size_t pts3d = 0;
+      for (const auto& data_id : frame.ImageIds()) {
+        const auto& image = reconstruction->Image(data_id.id);
+        for (const auto& point2D : image.Points2D()) {
+          if (point2D.HasPoint3D() &&
+              reconstruction->Point3D(point2D.point3D_id).track.Length() >=
+                  kMinTrackLength) {
+            ++pts3d;
+          }
+        }
+      }
+      if (pts3d < 4) to_deregister.push_back(frame_id);
+    }
+    for (const auto frame_id : to_deregister) {
+      reconstruction->DeRegisterFrame(frame_id);
+    }
+  };
+  prune_unsupported();
+  Check(reconstruction->NumRegImages() >= 2 && reconstruction->NumPoints3D() > 0,
+        "Rough-pose refinement lost camera support after triangulation");
+
+  // Iterative Huber BA + track merge/complete + outlier filtering (Keystone /
+  // VGGT-mu recipe).
+  colmap::IncrementalMapper::Options mapper_opts;
+  mapper_opts.fix_existing_frames = false;
+  mapper_opts.filter_max_reproj_error = 4.0;
+  mapper_opts.filter_min_tri_angle = options.min_tri_angle_deg;
+  mapper_opts.num_threads = num_threads;
+  mapper_opts.random_seed = 0;
+
+  auto make_ba = [&](colmap::CeresLossFunctionType loss, uint32_t max_iters) {
+    colmap::BundleAdjustmentOptions ba;
+    ba.refine_focal_length = (options.refine_intrinsics != 0);
+    ba.refine_extra_params = (options.refine_intrinsics != 0);
+    ba.refine_principal_point = (options.refine_principal_point != 0);
+    ba.refine_sensor_from_rig = false;
+    ba.refine_rig_from_world = true;
+    ba.min_track_length = static_cast<int>(kMinTrackLength);
+    ba.print_summary = false;
+    ba.check_if_stopped = check_if_stopped;
+    ba.ceres->loss_function_type = loss;
+    ba.ceres->loss_function_scale = 1.0;
+    ba.ceres->solver_options.max_num_iterations = max_iters;
+    ba.ceres->solver_options.max_linear_solver_iterations = 100;
+    ba.ceres->solver_options.function_tolerance = 1e-4;
+    ba.ceres->solver_options.num_threads = num_threads;
+    ba.ceres->solver_options.sparse_linear_algebra_library_type =
+        ceres::ACCELERATE_SPARSE;
+    ba.ceres->solver_options.dense_linear_algebra_library_type =
+        ceres::IsDenseLinearAlgebraLibraryTypeAvailable(ceres::LAPACK)
+            ? ceres::LAPACK
+            : ceres::EIGEN;
+    ba.ceres->solver_options.logging_type = ceres::SILENT;
+    return ba;
+  };
+
+  auto ba_huber =
+      make_ba(colmap::CeresLossFunctionType::HUBER, options.max_ba_iterations);
+  // Keep normalize_reconstruction=false so refined poses stay in the caller's
+  // world frame and scale, matching any dropped images that retain input poses.
+  mapper.IterativeGlobalRefinement(static_cast<int>(options.ba_passes),
+                                   0.0005,
+                                   mapper_opts,
+                                   ba_huber,
+                                   tri_opts,
+                                   /*normalize_reconstruction=*/false);
+  check_stop();
+
+  // Final pass: filter weak points/cameras and run least-squares BA fixing a
+  // two-camera gauge to avoid rank deficiency.
+  colmap::ObservationManager(*reconstruction)
+      .FilterAllPoints3D(4.0, options.min_tri_angle_deg);
+  colmap::ObservationManager(*reconstruction)
+      .FilterObservationsWithNegativeDepth();
+  prune_unsupported();
+  check_stop();
+  Check(reconstruction->NumRegImages() >= 2 && reconstruction->NumPoints3D() > 0,
+        "Rough-pose refinement produced too few registered views or 3D points");
+
+  const auto reg_ids = reconstruction->RegImageIds();
+  if (reg_ids.size() >= 2) {
+    colmap::BundleAdjustmentConfig config;
+    for (const auto image_id : reg_ids) config.AddImage(image_id);
+    // Anchor first registered camera and the camera farthest from it.
+    std::vector<colmap::Rigid3d> current_poses;
+    std::vector<size_t> idxs;
+    current_poses.reserve(reg_ids.size());
+    idxs.reserve(reg_ids.size());
+    for (size_t i = 0; i < reg_ids.size(); ++i) {
+      current_poses.push_back(reconstruction->Image(reg_ids[i]).CamFromWorld());
+      idxs.push_back(i);
+    }
+    const size_t anchor2 = FarthestPose(current_poses, idxs);
+    config.SetConstantRigFromWorldPose(
+        reconstruction->Image(reg_ids[0]).FrameId());
+    if (anchor2 != 0) {
+      config.SetConstantRigFromWorldPose(
+          reconstruction->Image(reg_ids[anchor2]).FrameId());
+    }
+    const uint32_t final_iters =
+        std::min<uint32_t>(300u, options.max_ba_iterations * 4u);
+    auto ba_final =
+        make_ba(colmap::CeresLossFunctionType::TRIVIAL, final_iters);
+    auto adjuster =
+        colmap::CreateDefaultBundleAdjuster(ba_final, config, *reconstruction);
+    const auto summary = adjuster->Solve();
+    check_stop();
+    Check(summary && summary->IsSolutionUsable(),
+          "Final rough-pose least-squares bundle adjustment failed");
+  }
+
+  colmap::ObservationManager(*reconstruction)
+      .FilterAllPoints3D(4.0, options.min_tri_angle_deg);
+  colmap::ObservationManager(*reconstruction)
+      .FilterObservationsWithNegativeDepth();
+  prune_unsupported();
+  mapper.EndReconstruction(/*discard=*/false);
+
+  const double reg_frac =
+      double(reconstruction->NumRegImages()) / double(image_ids.size());
+  Check(reconstruction->NumRegImages() >= 2 &&
+            reconstruction->NumPoints3D() > 0 &&
+            reg_frac >= options.minimum_registered_fraction,
+        "Rough-pose refinement did not meet minimum_registered_fraction");
+
+  reconstruction->UpdatePoint3DErrors();
   if (!image_path.empty()) {
     reconstruction->ExtractColorsForAllImages(image_path, num_threads);
   }

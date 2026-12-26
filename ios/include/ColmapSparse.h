@@ -61,6 +61,30 @@ typedef struct cm_sparse_pose {
   double camera_to_world[16];
 } cm_sparse_pose;
 
+typedef struct cm_sparse_pair {
+  uint32_t image_index1;
+  uint32_t image_index2;
+} cm_sparse_pair;
+
+typedef struct cm_sparse_rough_pose_options {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  // If nonzero, focal length and distortion parameters are refined jointly.
+  uint32_t refine_intrinsics;
+  // If nonzero, principal point (cx, cy) is refined jointly.
+  uint32_t refine_principal_point;
+  // Number of Huber BA + retriangulation/filter passes (1..5, default 2).
+  uint32_t ba_passes;
+  // Max iterations per Huber BA pass (1..300, default 50).
+  uint32_t max_ba_iterations;
+  // Initial reprojection threshold in pixels for rough-pose triangulation.
+  double initial_max_reproj_error;
+  // Minimum triangulation angle in degrees.
+  double min_tri_angle_deg;
+  // Minimum fraction of input images that must remain supported (0..1].
+  double minimum_registered_fraction;
+} cm_sparse_rough_pose_options;
+
 typedef struct cm_sparse_pose_refinement_options {
   uint32_t struct_size;
   uint32_t abi_version;
@@ -123,6 +147,8 @@ CM_SPARSE_API uint32_t cm_sparse_abi_version(void);
 CM_SPARSE_API cm_sparse_options cm_sparse_default_options(void);
 CM_SPARSE_API cm_sparse_pose_refinement_options
 cm_sparse_default_pose_refinement_options(void);
+CM_SPARSE_API cm_sparse_rough_pose_options
+cm_sparse_default_rough_pose_options(void);
 
 // Creates a single-use job, copying inputs/options/paths synchronously. Output
 // must not exist. A successful job atomically publishes images/ and sparse/0/.
@@ -160,6 +186,41 @@ CM_SPARSE_API cm_sparse_status cm_sparse_job_create_with_poses(
     size_t image_count,
     const cm_sparse_options* options,
     const cm_sparse_pose_refinement_options* refinement_options,
+    const char* output_path,
+    const char* metallib_path,
+    cm_sparse_job** job,
+    char* error_buffer,
+    size_t error_capacity);
+
+// Same as cm_sparse_job_create, but matches only the caller-supplied pairs
+// (e.g. from image retrieval or rough-camera proximity) instead of sequential
+// overlap and keyframe stride. Pairs are canonicalized and deduplicated.
+CM_SPARSE_API cm_sparse_status
+cm_sparse_job_create_with_pairs(const cm_sparse_image* images,
+                                size_t image_count,
+                                const cm_sparse_pair* pairs,
+                                size_t pair_count,
+                                const cm_sparse_options* options,
+                                const char* output_path,
+                                const char* metallib_path,
+                                cm_sparse_job** job,
+                                char* error_buffer,
+                                size_t error_capacity);
+
+// Hybrid rough-pose SfM: matches supplied pairs (or default schedule if
+// pairs == NULL && pair_count == 0), seeds cameras with rough poses and
+// intrinsics, triangulates, and runs iterative Huber + final least-squares
+// bundle adjustment refining poses, optional intrinsics, and 3D points.
+// Unlike cm_sparse_job_create_with_poses, cameras are free to move beyond
+// small trust regions to recover accurate geometry.
+CM_SPARSE_API cm_sparse_status cm_sparse_job_create_with_rough_poses(
+    const cm_sparse_image* images,
+    const cm_sparse_pose* poses,
+    size_t image_count,
+    const cm_sparse_pair* pairs,
+    size_t pair_count,
+    const cm_sparse_options* options,
+    const cm_sparse_rough_pose_options* rough_options,
     const char* output_path,
     const char* metallib_path,
     cm_sparse_job** job,

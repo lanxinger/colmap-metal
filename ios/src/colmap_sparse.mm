@@ -132,6 +132,50 @@ void ValidateRefinementOptions(const cm_sparse_pose_refinement_options& options)
           "Pose refinement options exceed the mobile pilot limits");
 }
 
+void ValidateRoughPoseOptions(const cm_sparse_rough_pose_options& options) {
+  Require(options.struct_size == sizeof(options) && options.abi_version == CM_SPARSE_ABI_VERSION,
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Incompatible rough pose options ABI");
+  Require(options.refine_intrinsics <= 1 && options.refine_principal_point <= 1 &&
+              options.ba_passes >= 1 && options.ba_passes <= 5 &&
+              options.max_ba_iterations >= 1 && options.max_ba_iterations <= 300 &&
+              std::isfinite(options.initial_max_reproj_error) &&
+              options.initial_max_reproj_error >= 1.0 &&
+              options.initial_max_reproj_error <= 50.0 &&
+              std::isfinite(options.min_tri_angle_deg) && options.min_tri_angle_deg > 0.0 &&
+              options.min_tri_angle_deg <= 10.0 &&
+              std::isfinite(options.minimum_registered_fraction) &&
+              options.minimum_registered_fraction > 0.0 &&
+              options.minimum_registered_fraction <= 1.0,
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Rough pose options exceed the mobile pilot limits");
+}
+
+std::vector<std::pair<size_t, size_t>> NormalizeCustomPairs(const cm_sparse_pair* raw_pairs,
+                                                            size_t pair_count,
+                                                            size_t image_count,
+                                                            uint32_t max_num_pairs) {
+  Require(raw_pairs != nullptr && pair_count >= 1,
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Custom pair list must be non-empty");
+  std::vector<std::pair<size_t, size_t>> pairs;
+  pairs.reserve(pair_count);
+  for (size_t i = 0; i < pair_count; ++i) {
+    const uint32_t a = raw_pairs[i].image_index1;
+    const uint32_t b = raw_pairs[i].image_index2;
+    Require(a < image_count && b < image_count && a != b,
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Custom pair index out of range or self-pair");
+    pairs.emplace_back(std::min(size_t(a), size_t(b)), std::max(size_t(a), size_t(b)));
+  }
+  std::sort(pairs.begin(), pairs.end());
+  pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+  Require(pairs.size() <= max_num_pairs,
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Custom pair list exceeds max_num_pairs");
+  return pairs;
+}
+
 colmap::Rigid3d MakeCamFromWorld(const cm_sparse_pose& pose) {
   const Eigen::Map<const Eigen::Matrix4d> matrix(pose.camera_to_world);
   const Eigen::Matrix3d rotation = matrix.topLeftCorner<3, 3>();
@@ -341,6 +385,8 @@ struct cm_sparse_job {
   std::vector<std::pair<size_t, size_t>> pairs;
   std::vector<colmap::Rigid3d> initial_cam_from_world;
   cm_sparse_pose_refinement_options refinement_options{};
+  cm_sparse_rough_pose_options rough_options{};
+  bool rough_pose_mode = false;
   std::vector<cm_sparse_pose> refined_poses;
   bool succeeded = false;
   fs::path output_path;
@@ -650,6 +696,45 @@ std::shared_ptr<colmap::Reconstruction> RefinePoses(
   return reconstruction;
 }
 
+std::shared_ptr<colmap::Reconstruction> RefineRoughPoses(
+    cm_sparse_job& job,
+    const fs::path& image_path,
+    const std::shared_ptr<colmap::Database>& database) {
+  job.Notify(CM_SPARSE_MAPPING, 0, job.images.size());
+  const auto stopped = [&job] { return job.cancelled.load() || job.TimedOut(); };
+  std::vector<colmap::image_t> image_ids;
+  image_ids.reserve(job.images.size());
+  for (const auto& input : job.images) image_ids.push_back(input.image_id);
+  std::shared_ptr<colmap::Reconstruction> reconstruction;
+  try {
+    reconstruction = colmap_sparse::TriangulateAndRefineRoughPoses(database,
+                                                                   image_path,
+                                                                   image_ids,
+                                                                   job.initial_cam_from_world,
+                                                                   job.rough_options,
+                                                                   job.options.num_threads,
+                                                                   stopped);
+  } catch (const std::runtime_error& error) {
+    job.Check();
+    throw Failure(CM_SPARSE_RECONSTRUCTION_FAILED, error.what());
+  }
+  job.Check();
+  job.refined_poses.clear();
+  job.refined_poses.reserve(job.images.size());
+  for (size_t i = 0; i < job.images.size(); ++i) {
+    const auto& input = job.images[i];
+    if (reconstruction->ExistsImage(input.image_id) &&
+        reconstruction->Image(input.image_id).HasPose()) {
+      job.refined_poses.push_back(
+          MakePublicPose(reconstruction->Image(input.image_id).CamFromWorld()));
+    } else {
+      job.refined_poses.push_back(MakePublicPose(job.initial_cam_from_world[i]));
+    }
+  }
+  job.Notify(CM_SPARSE_MAPPING, reconstruction->NumRegImages(), job.images.size());
+  return reconstruction;
+}
+
 cm_sparse_result Run(cm_sparse_job& job) {
   StagingDirectory staging(job.output_path.parent_path());
   const fs::path dataset = staging.path / "dataset";
@@ -660,7 +745,8 @@ cm_sparse_result Run(cm_sparse_job& job) {
   Extract(job, images, *database);
   Match(job, *database);
   auto reconstruction = job.initial_cam_from_world.empty() ? Map(job, images, database)
-                                                           : RefinePoses(job, images, database);
+                        : job.rough_pose_mode ? RefineRoughPoses(job, images, database)
+                                              : RefinePoses(job, images, database);
   database.reset();
   job.Notify(CM_SPARSE_EXPORTING, 0, 1);
   fs::create_directories(dataset / "sparse" / "0");
@@ -699,6 +785,78 @@ cm_sparse_result Run(cm_sparse_job& job) {
 void CopyError(const char* message, char* buffer, size_t capacity) noexcept {
   if (buffer && capacity) std::snprintf(buffer, capacity, "%s", message);
 }
+
+std::unique_ptr<cm_sparse_job> CreateJobCore(const cm_sparse_image* images,
+                                             size_t image_count,
+                                             const cm_sparse_options* options,
+                                             const char* output_path,
+                                             const char* metallib_path,
+                                             bool use_default_pairs) {
+  Require(images && options && output_path && *output_path && metallib_path && *metallib_path,
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Missing required argument");
+  ValidateOptions(*options);
+  Require(image_count >= 2 && image_count <= options->max_images,
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Image count must be 2..max_images");
+  auto job = std::make_unique<cm_sparse_job>();
+  job->options = *options;
+  if (use_default_pairs) {
+    job->pairs = MakePairs(image_count, *options);
+  }
+  fs::path requested = fs::absolute(output_path).lexically_normal();
+  if (requested.filename().empty() && requested.has_parent_path()) {
+    requested = requested.parent_path();
+  }
+  Require(!requested.filename().empty() && fs::is_directory(requested.parent_path()),
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Output parent directory must exist");
+  job->output_path = fs::canonical(requested.parent_path()) / requested.filename();
+  Require(!fs::exists(fs::symlink_status(job->output_path)),
+          CM_SPARSE_INVALID_ARGUMENT,
+          "Output path already exists");
+  Require(
+      fs::is_regular_file(metallib_path), CM_SPARSE_INVALID_ARGUMENT, "Missing package metallib");
+  job->metallib_path = fs::canonical(metallib_path).string();
+  colmap::FlatHashMap<uint32_t, colmap::Camera> calibrations;
+  for (size_t i = 0; i < image_count; ++i) {
+    Require(images[i].path && fs::is_regular_file(images[i].path),
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Input image must be an existing regular file");
+    Input input;
+    input.path = fs::canonical(images[i].path);
+    input.calibration_id = images[i].camera.calibration_id;
+    input.camera = MakeCamera(images[i].camera);
+    const auto [it, inserted] = calibrations.emplace(input.calibration_id, input.camera);
+    Require(inserted || (it->second.model_id == input.camera.model_id &&
+                         it->second.width == input.camera.width &&
+                         it->second.height == input.camera.height &&
+                         it->second.params == input.camera.params),
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Images sharing calibration_id have different calibration");
+    auto lower_extension = [](const fs::path& file_path) {
+      std::string ext = file_path.extension().string();
+      std::transform(
+          ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+      return ext;
+    };
+    auto is_supported_extension = [](const std::string& ext) {
+      return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".heic";
+    };
+    std::string extension = lower_extension(fs::path(images[i].path));
+    if (!is_supported_extension(extension)) {
+      extension = lower_extension(input.path);
+    }
+    Require(is_supported_extension(extension),
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Supported image extensions: jpg, jpeg, png, heic");
+    char name[32];
+    std::snprintf(name, sizeof(name), "%06zu", i + 1);
+    input.name = name + extension;
+    job->images.push_back(std::move(input));
+  }
+  return job;
+}
 }  // namespace
 
 extern "C" {
@@ -732,6 +890,20 @@ cm_sparse_pose_refinement_options cm_sparse_default_pose_refinement_options(void
   return options;
 }
 
+cm_sparse_rough_pose_options cm_sparse_default_rough_pose_options(void) {
+  cm_sparse_rough_pose_options options{};
+  options.struct_size = sizeof(options);
+  options.abi_version = CM_SPARSE_ABI_VERSION;
+  options.refine_intrinsics = 1;
+  options.refine_principal_point = 0;
+  options.ba_passes = 2;
+  options.max_ba_iterations = 50;
+  options.initial_max_reproj_error = 15.0;
+  options.min_tri_angle_deg = 1.0;
+  options.minimum_registered_fraction = 0.5;
+  return options;
+}
+
 cm_sparse_status cm_sparse_job_create(const cm_sparse_image* images,
                                       size_t image_count,
                                       const cm_sparse_options* options,
@@ -743,68 +915,9 @@ cm_sparse_status cm_sparse_job_create(const cm_sparse_image* images,
   if (output) *output = nullptr;
   CopyError("", error_buffer, error_capacity);
   try {
-    Require(output && images && options && output_path && *output_path && metallib_path &&
-                *metallib_path,
-            CM_SPARSE_INVALID_ARGUMENT,
-            "Missing required argument");
-    ValidateOptions(*options);
-    Require(image_count >= 2 && image_count <= options->max_images,
-            CM_SPARSE_INVALID_ARGUMENT,
-            "Image count must be 2..max_images");
-    auto job = std::make_unique<cm_sparse_job>();
-    job->options = *options;
-    job->pairs = MakePairs(image_count, *options);
-    fs::path requested = fs::absolute(output_path).lexically_normal();
-    if (requested.filename().empty() && requested.has_parent_path()) {
-      requested = requested.parent_path();
-    }
-    Require(!requested.filename().empty() && fs::is_directory(requested.parent_path()),
-            CM_SPARSE_INVALID_ARGUMENT,
-            "Output parent directory must exist");
-    job->output_path = fs::canonical(requested.parent_path()) / requested.filename();
-    Require(!fs::exists(fs::symlink_status(job->output_path)),
-            CM_SPARSE_INVALID_ARGUMENT,
-            "Output path already exists");
-    Require(
-        fs::is_regular_file(metallib_path), CM_SPARSE_INVALID_ARGUMENT, "Missing package metallib");
-    job->metallib_path = fs::canonical(metallib_path).string();
-    colmap::FlatHashMap<uint32_t, colmap::Camera> calibrations;
-    for (size_t i = 0; i < image_count; ++i) {
-      Require(images[i].path && fs::is_regular_file(images[i].path),
-              CM_SPARSE_INVALID_ARGUMENT,
-              "Input image must be an existing regular file");
-      Input input;
-      input.path = fs::canonical(images[i].path);
-      input.calibration_id = images[i].camera.calibration_id;
-      input.camera = MakeCamera(images[i].camera);
-      const auto [it, inserted] = calibrations.emplace(input.calibration_id, input.camera);
-      Require(inserted || (it->second.model_id == input.camera.model_id &&
-                           it->second.width == input.camera.width &&
-                           it->second.height == input.camera.height &&
-                           it->second.params == input.camera.params),
-              CM_SPARSE_INVALID_ARGUMENT,
-              "Images sharing calibration_id have different calibration");
-      auto lower_extension = [](const fs::path& file_path) {
-        std::string ext = file_path.extension().string();
-        std::transform(
-            ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-        return ext;
-      };
-      auto is_supported_extension = [](const std::string& ext) {
-        return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".heic";
-      };
-      std::string extension = lower_extension(fs::path(images[i].path));
-      if (!is_supported_extension(extension)) {
-        extension = lower_extension(input.path);
-      }
-      Require(is_supported_extension(extension),
-              CM_SPARSE_INVALID_ARGUMENT,
-              "Supported image extensions: jpg, jpeg, png, heic");
-      char name[32];
-      std::snprintf(name, sizeof(name), "%06zu", i + 1);
-      input.name = name + extension;
-      job->images.push_back(std::move(input));
-    }
+    Require(output != nullptr, CM_SPARSE_INVALID_ARGUMENT, "Missing required argument");
+    auto job = CreateJobCore(
+        images, image_count, options, output_path, metallib_path, /*use_default_pairs=*/true);
     *output = job.release();
     return CM_SPARSE_SUCCESS;
   } catch (const Failure& error) {
@@ -859,6 +972,100 @@ cm_sparse_status cm_sparse_job_create_with_poses(
     if (status != CM_SPARSE_SUCCESS) return status;
     std::unique_ptr<cm_sparse_job> job(created);
     job->refinement_options = *refinement_options;
+    job->initial_cam_from_world.reserve(image_count);
+    for (size_t i = 0; i < image_count; ++i) {
+      job->initial_cam_from_world.push_back(MakeCamFromWorld(poses[i]));
+    }
+    *output = job.release();
+    return CM_SPARSE_SUCCESS;
+  } catch (const Failure& error) {
+    CopyError(error.what(), error_buffer, error_capacity);
+    return error.status;
+  } catch (const std::bad_alloc&) {
+    CopyError("Not enough memory", error_buffer, error_capacity);
+    return CM_SPARSE_RESOURCE_ERROR;
+  } catch (const std::exception& error) {
+    CopyError(error.what(), error_buffer, error_capacity);
+    return CM_SPARSE_INTERNAL_ERROR;
+  } catch (...) {
+    CopyError("Unknown native error", error_buffer, error_capacity);
+    return CM_SPARSE_INTERNAL_ERROR;
+  }
+}
+
+cm_sparse_status cm_sparse_job_create_with_pairs(const cm_sparse_image* images,
+                                                 size_t image_count,
+                                                 const cm_sparse_pair* pairs,
+                                                 size_t pair_count,
+                                                 const cm_sparse_options* options,
+                                                 const char* output_path,
+                                                 const char* metallib_path,
+                                                 cm_sparse_job** output,
+                                                 char* error_buffer,
+                                                 size_t error_capacity) {
+  if (output) *output = nullptr;
+  CopyError("", error_buffer, error_capacity);
+  try {
+    Require(output && options, CM_SPARSE_INVALID_ARGUMENT, "Missing required argument");
+    ValidateOptions(*options);
+    auto normalized = NormalizeCustomPairs(pairs, pair_count, image_count, options->max_num_pairs);
+    auto job = CreateJobCore(
+        images, image_count, options, output_path, metallib_path, /*use_default_pairs=*/false);
+    job->pairs = std::move(normalized);
+    *output = job.release();
+    return CM_SPARSE_SUCCESS;
+  } catch (const Failure& error) {
+    CopyError(error.what(), error_buffer, error_capacity);
+    return error.status;
+  } catch (const std::bad_alloc&) {
+    CopyError("Not enough memory", error_buffer, error_capacity);
+    return CM_SPARSE_RESOURCE_ERROR;
+  } catch (const std::exception& error) {
+    CopyError(error.what(), error_buffer, error_capacity);
+    return CM_SPARSE_INTERNAL_ERROR;
+  } catch (...) {
+    CopyError("Unknown native error", error_buffer, error_capacity);
+    return CM_SPARSE_INTERNAL_ERROR;
+  }
+}
+
+cm_sparse_status cm_sparse_job_create_with_rough_poses(
+    const cm_sparse_image* images,
+    const cm_sparse_pose* poses,
+    size_t image_count,
+    const cm_sparse_pair* pairs,
+    size_t pair_count,
+    const cm_sparse_options* options,
+    const cm_sparse_rough_pose_options* rough_options,
+    const char* output_path,
+    const char* metallib_path,
+    cm_sparse_job** output,
+    char* error_buffer,
+    size_t error_capacity) {
+  if (output) *output = nullptr;
+  CopyError("", error_buffer, error_capacity);
+  try {
+    Require(output && poses && options && rough_options && image_count >= 3,
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Rough-pose refinement needs at least three poses and required arguments");
+    ValidateOptions(*options);
+    ValidateRoughPoseOptions(*rough_options);
+    std::vector<std::pair<size_t, size_t>> normalized;
+    const bool has_custom_pairs = (pairs != nullptr || pair_count != 0);
+    if (has_custom_pairs) {
+      normalized = NormalizeCustomPairs(pairs, pair_count, image_count, options->max_num_pairs);
+    }
+    auto job = CreateJobCore(images,
+                             image_count,
+                             options,
+                             output_path,
+                             metallib_path,
+                             /*use_default_pairs=*/!has_custom_pairs);
+    if (has_custom_pairs) {
+      job->pairs = std::move(normalized);
+    }
+    job->rough_pose_mode = true;
+    job->rough_options = *rough_options;
     job->initial_cam_from_world.reserve(image_count);
     for (size_t i = 0; i < image_count; ++i) {
       job->initial_cam_from_world.push_back(MakeCamFromWorld(poses[i]));

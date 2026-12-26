@@ -384,6 +384,7 @@ struct cm_sparse_job {
   std::vector<Input> images;
   std::vector<std::pair<size_t, size_t>> pairs;
   std::vector<colmap::Rigid3d> initial_cam_from_world;
+  std::vector<bool> initial_pose_valid;
   cm_sparse_pose_refinement_options refinement_options{};
   cm_sparse_rough_pose_options rough_options{};
   bool rough_pose_mode = false;
@@ -711,6 +712,7 @@ std::shared_ptr<colmap::Reconstruction> RefineRoughPoses(
                                                                    image_path,
                                                                    image_ids,
                                                                    job.initial_cam_from_world,
+                                                                   job.initial_pose_valid,
                                                                    job.rough_options,
                                                                    job.options.num_threads,
                                                                    stopped);
@@ -727,8 +729,10 @@ std::shared_ptr<colmap::Reconstruction> RefineRoughPoses(
         reconstruction->Image(input.image_id).HasPose()) {
       job.refined_poses.push_back(
           MakePublicPose(reconstruction->Image(input.image_id).CamFromWorld()));
-    } else {
+    } else if (job.initial_pose_valid.empty() || job.initial_pose_valid[i]) {
       job.refined_poses.push_back(MakePublicPose(job.initial_cam_from_world[i]));
+    } else {
+      job.refined_poses.push_back(MakePublicPose(colmap::Rigid3d()));
     }
   }
   job.Notify(CM_SPARSE_MAPPING, reconstruction->NumRegImages(), job.images.size());
@@ -1069,6 +1073,76 @@ cm_sparse_status cm_sparse_job_create_with_rough_poses(
     job->initial_cam_from_world.reserve(image_count);
     for (size_t i = 0; i < image_count; ++i) {
       job->initial_cam_from_world.push_back(MakeCamFromWorld(poses[i]));
+    }
+    *output = job.release();
+    return CM_SPARSE_SUCCESS;
+  } catch (const Failure& error) {
+    CopyError(error.what(), error_buffer, error_capacity);
+    return error.status;
+  } catch (const std::bad_alloc&) {
+    CopyError("Not enough memory", error_buffer, error_capacity);
+    return CM_SPARSE_RESOURCE_ERROR;
+  } catch (const std::exception& error) {
+    CopyError(error.what(), error_buffer, error_capacity);
+    return CM_SPARSE_INTERNAL_ERROR;
+  } catch (...) {
+    CopyError("Unknown native error", error_buffer, error_capacity);
+    return CM_SPARSE_INTERNAL_ERROR;
+  }
+}
+
+cm_sparse_status cm_sparse_job_create_with_partial_rough_poses(
+    const cm_sparse_image* images,
+    const cm_sparse_pose* poses,
+    const uint8_t* pose_valid,
+    size_t image_count,
+    const cm_sparse_pair* pairs,
+    size_t pair_count,
+    const cm_sparse_options* options,
+    const cm_sparse_rough_pose_options* rough_options,
+    const char* output_path,
+    const char* metallib_path,
+    cm_sparse_job** output,
+    char* error_buffer,
+    size_t error_capacity) {
+  if (output) *output = nullptr;
+  CopyError("", error_buffer, error_capacity);
+  try {
+    Require(output && poses && pose_valid && options && rough_options && image_count >= 3,
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Partial rough-pose refinement needs at least three images and required arguments");
+    ValidateOptions(*options);
+    ValidateRoughPoseOptions(*rough_options);
+    size_t valid_count = 0;
+    for (size_t i = 0; i < image_count; ++i) {
+      Require(pose_valid[i] <= 1, CM_SPARSE_INVALID_ARGUMENT, "pose_valid entries must be 0 or 1");
+      if (pose_valid[i] != 0) ++valid_count;
+    }
+    Require(valid_count >= 3,
+            CM_SPARSE_INVALID_ARGUMENT,
+            "Partial rough-pose refinement requires at least three valid seed poses");
+    std::vector<std::pair<size_t, size_t>> normalized;
+    const bool has_custom_pairs = (pairs != nullptr || pair_count != 0);
+    if (has_custom_pairs) {
+      normalized = NormalizeCustomPairs(pairs, pair_count, image_count, options->max_num_pairs);
+    }
+    auto job = CreateJobCore(images,
+                             image_count,
+                             options,
+                             output_path,
+                             metallib_path,
+                             /*use_default_pairs=*/!has_custom_pairs);
+    if (has_custom_pairs) {
+      job->pairs = std::move(normalized);
+    }
+    job->rough_pose_mode = true;
+    job->rough_options = *rough_options;
+    job->initial_cam_from_world.reserve(image_count);
+    job->initial_pose_valid.reserve(image_count);
+    for (size_t i = 0; i < image_count; ++i) {
+      const bool valid = (pose_valid[i] != 0);
+      job->initial_pose_valid.push_back(valid);
+      job->initial_cam_from_world.push_back(valid ? MakeCamFromWorld(poses[i]) : colmap::Rigid3d());
     }
     *output = job.release();
     return CM_SPARSE_SUCCESS;

@@ -435,14 +435,23 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
   Check(reconstruction->NumPoints3D() > 0,
         "Rough-pose triangulation produced no 3D points");
 
-  // Drop completely unsupported cameras before bundle adjustment.
+  // Drop cameras without enough BA-eligible (track length >= 3) observations
+  // before bundle adjustment so retained views actually participate in the solve.
+  constexpr size_t kMinTrackLength = 3;
   auto prune_unsupported = [&]() {
     std::vector<colmap::frame_t> to_deregister;
     for (const auto frame_id : reconstruction->RegFrameIds()) {
       const auto& frame = reconstruction->Frame(frame_id);
       size_t pts3d = 0;
       for (const auto& data_id : frame.ImageIds()) {
-        pts3d += reconstruction->Image(data_id.id).NumPoints3D();
+        const auto& image = reconstruction->Image(data_id.id);
+        for (const auto& point2D : image.Points2D()) {
+          if (point2D.HasPoint3D() &&
+              reconstruction->Point3D(point2D.point3D_id).track.Length() >=
+                  kMinTrackLength) {
+            ++pts3d;
+          }
+        }
       }
       if (pts3d < 4) to_deregister.push_back(frame_id);
     }
@@ -459,7 +468,7 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
   colmap::IncrementalMapper::Options mapper_opts;
   mapper_opts.fix_existing_frames = false;
   mapper_opts.filter_max_reproj_error = 4.0;
-  mapper_opts.filter_min_tri_angle = 1.5;
+  mapper_opts.filter_min_tri_angle = options.min_tri_angle_deg;
   mapper_opts.num_threads = num_threads;
   mapper_opts.random_seed = 0;
 
@@ -470,7 +479,7 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
     ba.refine_principal_point = (options.refine_principal_point != 0);
     ba.refine_sensor_from_rig = false;
     ba.refine_rig_from_world = true;
-    ba.min_track_length = 3;
+    ba.min_track_length = static_cast<int>(kMinTrackLength);
     ba.print_summary = false;
     ba.check_if_stopped = check_if_stopped;
     ba.ceres->loss_function_type = loss;
@@ -491,17 +500,20 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
 
   auto ba_huber =
       make_ba(colmap::CeresLossFunctionType::HUBER, options.max_ba_iterations);
+  // Keep normalize_reconstruction=false so refined poses stay in the caller's
+  // world frame and scale, matching any dropped images that retain input poses.
   mapper.IterativeGlobalRefinement(static_cast<int>(options.ba_passes),
                                    0.0005,
                                    mapper_opts,
                                    ba_huber,
                                    tri_opts,
-                                   /*normalize_reconstruction=*/true);
+                                   /*normalize_reconstruction=*/false);
   check_stop();
 
   // Final pass: filter weak points/cameras and run least-squares BA fixing a
   // two-camera gauge to avoid rank deficiency.
-  colmap::ObservationManager(*reconstruction).FilterAllPoints3D(4.0, 1.5);
+  colmap::ObservationManager(*reconstruction)
+      .FilterAllPoints3D(4.0, options.min_tri_angle_deg);
   colmap::ObservationManager(*reconstruction)
       .FilterObservationsWithNegativeDepth();
   prune_unsupported();
@@ -541,7 +553,8 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
           "Final rough-pose least-squares bundle adjustment failed");
   }
 
-  colmap::ObservationManager(*reconstruction).FilterAllPoints3D(4.0, 1.5);
+  colmap::ObservationManager(*reconstruction)
+      .FilterAllPoints3D(4.0, options.min_tri_angle_deg);
   colmap::ObservationManager(*reconstruction)
       .FilterObservationsWithNegativeDepth();
   prune_unsupported();

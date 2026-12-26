@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -414,14 +415,26 @@ std::shared_ptr<colmap::Reconstruction> TriangulateAndRefineRoughPoses(
   colmap::IncrementalMapper mapper(cache);
   mapper.BeginReconstruction(reconstruction);
 
+  double min_focal = std::numeric_limits<double>::infinity();
+  for (const auto image_id : seeded_ids) {
+    const auto& cam = *reconstruction->Image(image_id).CameraPtr();
+    const double f = std::min(cam.FocalLengthX(), cam.FocalLengthY());
+    if (std::isfinite(f) && f > 1.0) min_focal = std::min(min_focal, f);
+  }
+  // Convert pixel tolerance to an angular threshold in degrees for create/continue.
+  const double initial_angle_deg =
+      std::isfinite(min_focal)
+          ? colmap::RadToDeg(std::atan(options.initial_max_reproj_error / min_focal))
+          : 0.0;
+
   colmap::IncrementalTriangulator::Options tri_opts;
   tri_opts.complete_max_reproj_error = options.initial_max_reproj_error;
   tri_opts.merge_max_reproj_error = options.initial_max_reproj_error;
   tri_opts.min_angle = options.min_tri_angle_deg;
   tri_opts.create_max_angle_error =
-      std::max(tri_opts.create_max_angle_error, options.initial_max_reproj_error);
+      std::max(tri_opts.create_max_angle_error, initial_angle_deg);
   tri_opts.continue_max_angle_error =
-      std::max(tri_opts.continue_max_angle_error, options.initial_max_reproj_error);
+      std::max(tri_opts.continue_max_angle_error, initial_angle_deg);
   tri_opts.re_max_angle_error =
       std::max({tri_opts.re_max_angle_error,
                 tri_opts.create_max_angle_error,

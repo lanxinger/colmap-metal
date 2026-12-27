@@ -66,9 +66,10 @@ Physical-device reconstruction, thermal behavior, and msplat interoperability
 still require device validation.
 
 Build logs and package provenance are retained as CI artifacts. The separate
-`COLMAP (Mac)` workflow checks formatting once, then builds and runs the desktop
-Metal/C++ test suite on one arm64 runner with STD and BOOST hash backends
-(MVS disabled) and with the STD backend and MVS enabled.
+`COLMAP (Mac)` workflow checks formatting once, then runs
+[`scripts/ci-macos.sh`](../scripts/ci-macos.sh) on one arm64 runner to build
+and test the desktop Metal/C++ suite with `MVS_ENABLED=OFF` and
+`MVS_ENABLED=ON`.
 
 ## Capture and reconstruction contract
 
@@ -198,6 +199,38 @@ stop. Poses are copied before releasing the native job. Host tests establish API
 and solver behavior; iPhone latency and downstream Gaussian quality require a
 matched device comparison.
 
+## Custom pairs and rough-pose hybrid SfM (C API)
+
+Release `0.4.0` adds three backward-compatible entry points to the
+`ColmapSparseNative` C interface ([`include/ColmapSparse.h`](include/ColmapSparse.h),
+keeping `CM_SPARSE_ABI_VERSION 1` unchanged). These three entry points are
+currently exposed through the C API only; `reconstruct` and `refineKnownPoses`
+also have Swift wrappers in `ColmapSparse`.
+
+- **`cm_sparse_job_create_with_pairs`**: runs extraction, matching, and
+  incremental mapping using caller-supplied `cm_sparse_pair` entries instead of
+  the default sequential/keyframe schedule. Pairs are canonicalized and
+  deduplicated before enforcing `max_num_pairs`.
+- **`cm_sparse_job_create_with_rough_poses`**: hybrid rough-pose SfM initialized
+  with `cm_sparse_default_rough_pose_options()`. It matches supplied pairs (or
+  the default schedule when `pairs == NULL && pair_count == 0`), triangulates
+  under the rough poses with generous initial reprojection tolerance, drops
+  unsupported views, runs iterative Huber bundle adjustment with optional
+  intrinsics and principal-point refinement (without normalizing the
+  reconstruction), and finishes with least-squares BA fixing a two-camera gauge.
+  Cameras can move beyond the tight trust regions of `refineKnownPoses`.
+- **`cm_sparse_job_create_with_partial_rough_poses`**: partial rough-pose
+  hybrid SfM for >100-photo captures where only a subset of views have rough
+  pose seeds. Entries with `pose_valid[i] == 1` (at least 3 required) seed and
+  refine the initial model; entries with `pose_valid[i] == 0` are ignored in
+  `poses[]` and registered incrementally before a final joint global Huber BA
+  and two-camera-anchored least-squares solve. Unregistered views without an
+  initial pose receive the identity transform from
+  `cm_sparse_job_copy_refined_poses`.
+
+`cm_sparse_job_copy_refined_poses` works for known-pose, rough-pose, and
+partial rough-pose jobs after a successful run.
+
 ## Resource defaults
 
 | Setting | Default | Allowed range |
@@ -265,10 +298,13 @@ loading already performs that conversion and is the initial integration path.
 After `bash scripts/build-ios.sh macosx`:
 
 ```sh
-build-ios/core/macosx-arm64/bitmap_apple_test
+ctest --test-dir build-ios/core/macosx-arm64 --output-on-failure
 build-ios/core/macosx-arm64/sparse_smoke --test \
   build-ios/core/macosx-arm64/sift.metallib
 ```
+
+CTest runs `bitmap_apple_test`, `pose_refinement_test`,
+`known_pose_reconstruction_test`, and `rough_pose_reconstruction_test`.
 
 A calibrated fixture can exercise the entire package path:
 

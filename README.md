@@ -183,18 +183,30 @@ bash scripts/build-ios.sh all
 COLMAP_SPARSE_LOCAL_BUILD=1 swift test --jobs 2
 ```
 
-Add this repository as a Swift package using the `0.4.0` release. SwiftPM
+Add this repository as a Swift package using the
+[`0.4.0` release](https://github.com/lanxinger/colmap-metal/releases/tag/0.4.0)
+(see all [releases](https://github.com/lanxinger/colmap-metal/releases)). SwiftPM
 downloads the versioned XCFramework release asset and verifies its checksum;
 the package includes the platform-specific Metal resources. For native development,
 the build script generates `Artifacts/ColmapSparse.xcframework` and refreshes the
 shader resources. Set `COLMAP_SPARSE_LOCAL_BUILD=1` when testing a new native build. This package uses a separate sparse-only build from the desktop CLI.
 
 Supply images in capture order with explicit camera calibration. The package
-runs Metal SIFT extraction and matching followed by incremental mapping, then
-exports the largest connected model under `images/` and `sparse/0/`, subject to
-its registration threshold. It supports cooperative cancellation and bounded
-resource settings. The exported dataset can be loaded by msplat for Gaussian
-splat training.
+runs Metal SIFT extraction and matching, then exports the largest connected model
+under `images/` and `sparse/0/`, subject to its registration threshold. It
+supports cooperative cancellation and bounded resource settings, and the exported
+dataset can be loaded by msplat for Gaussian splat training. Supported workflows
+in `0.4.0` include:
+
+* Incremental sparse reconstruction (`SparseReconstructor.reconstruct` /
+  `cm_sparse_job_create`).
+* Known-pose trajectory refinement (`SparseReconstructor.refineKnownPoses` /
+  `cm_sparse_job_create_with_poses`).
+* Custom matching pair lists (`cm_sparse_job_create_with_pairs`,
+  `ColmapSparseNative` C API).
+* Rough-pose bundle adjustment and partial rough-pose hybrid SfM for
+  >100-photo captures (`cm_sparse_job_create_with_rough_poses` and
+  `cm_sparse_job_create_with_partial_rough_poses`, `ColmapSparseNative` C API).
 
 See the [Apple package guide](ios/README.md) for API examples, calibration and
 output requirements, build configuration, measured iPhone and app validation,
@@ -320,8 +332,11 @@ If you use the image retrieval / vocabulary tree engine, please cite:
 Contribution
 ------------
 
-Contributions (bug reports, bug fixes, improvements, etc.) are very welcome and
-should be submitted in the form of new issues and/or pull requests on GitHub.
+Contributions (bug fixes, improvements, and documentation updates) are very
+welcome. Submit fork-specific changes as pull requests on
+[lanxinger/colmap-metal](https://github.com/lanxinger/colmap-metal/pulls)
+(issues are disabled on this fork), and report bugs reproducible in upstream
+COLMAP on the [upstream issue tracker](https://github.com/colmap/colmap/issues).
 
 License
 -------

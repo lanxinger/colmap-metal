@@ -289,4 +289,16 @@ if(COLMAP_IOS_BUILD_TESTS)
                           Eigen3::Eigen glog::glog Ceres::ceres)
     add_test(NAME known_pose_reconstruction_test COMMAND known_pose_reconstruction_test)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/rough_pose_reconstruction_test.cc")
+    add_executable(rough_pose_reconstruction_test tests/rough_pose_reconstruction_test.cc)
+    target_include_directories(rough_pose_reconstruction_test PRIVATE
+      "${CMAKE_CURRENT_BINARY_DIR}/generated/include"
+      "${COLMAP_ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_include_directories(rough_pose_reconstruction_test SYSTEM PRIVATE "${boost_include}")
+    target_compile_definitions(rough_pose_reconstruction_test PRIVATE
+      EIGEN_MPL2_ONLY GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7)
+    target_link_libraries(rough_pose_reconstruction_test PRIVATE colmap_sparse
+                          Eigen3::Eigen glog::glog Ceres::ceres)
+    add_test(NAME rough_pose_reconstruction_test COMMAND rough_pose_reconstruction_test)
+  endif()
 endif()

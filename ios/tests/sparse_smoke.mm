@@ -195,6 +195,260 @@ static void KnownPoseBoundaryTests(const std::string& image,
   }
 }
 
+static void CustomPairsAndRoughPoseBoundaryTests(const std::string& image,
+                                                 const cm_sparse_camera& camera,
+                                                 const std::string& output,
+                                                 const fs::path& root,
+                                                 const char* metallib) {
+  const auto defaults = cm_sparse_default_rough_pose_options();
+  Check(defaults.struct_size == sizeof(defaults) && defaults.abi_version == CM_SPARSE_ABI_VERSION &&
+            defaults.refine_intrinsics == 1 && defaults.refine_principal_point == 0 &&
+            defaults.ba_passes == 2 && defaults.max_ba_iterations == 50 &&
+            defaults.initial_max_reproj_error == 15.0 && defaults.min_tri_angle_deg == 1.0 &&
+            defaults.minimum_registered_fraction == 0.5,
+        "Unexpected rough-pose option defaults");
+
+  std::array<cm_sparse_image, 4> inputs{{{image.c_str(), camera},
+                                         {image.c_str(), camera},
+                                         {image.c_str(), camera},
+                                         {image.c_str(), camera}}};
+  const std::array<cm_sparse_pose, 4> valid_poses = {Pose(1.0), Pose(1.1), Pose(1.2), Pose(1.3)};
+  std::array<char, 512> error{};
+  auto options = cm_sparse_default_options();
+
+  // cm_sparse_job_create_with_pairs validation and deduplication.
+  {
+    auto create_pairs =
+        [&](const cm_sparse_pair* pairs, size_t pair_count, size_t image_count, Job& job) {
+          return cm_sparse_job_create_with_pairs(inputs.data(),
+                                                 image_count,
+                                                 pairs,
+                                                 pair_count,
+                                                 &options,
+                                                 output.c_str(),
+                                                 metallib,
+                                                 &job.value,
+                                                 error.data(),
+                                                 error.size());
+        };
+    auto reject_pairs = [&](const cm_sparse_pair* pairs, size_t pair_count, size_t image_count) {
+      Job job;
+      Check(create_pairs(pairs, pair_count, image_count, job) == CM_SPARSE_INVALID_ARGUMENT &&
+                !job.value && error[0],
+            "Invalid custom-pair job accepted or missing diagnostic");
+      Check(!fs::exists(output) && NoStaging(root), "Invalid custom-pair job leaked output");
+    };
+    const cm_sparse_pair oob_pair{0, 3};
+    const cm_sparse_pair self_pair{1, 1};
+    const std::array<cm_sparse_pair, 3> too_many_unique{{{0, 1}, {0, 2}, {1, 2}}};
+    const std::array<cm_sparse_pair, 3> dedup_pairs{{{0, 1}, {1, 0}, {0, 2}}};
+    reject_pairs(nullptr, 1, 3);
+    reject_pairs(dedup_pairs.data(), 0, 3);
+    reject_pairs(&oob_pair, 1, 3);
+    reject_pairs(&self_pair, 1, 3);
+    options.max_num_pairs = 2;
+    reject_pairs(too_many_unique.data(), too_many_unique.size(), 3);
+    {
+      Job job;
+      Check(create_pairs(dedup_pairs.data(), dedup_pairs.size(), 3, job) == CM_SPARSE_SUCCESS,
+            error.data());
+      std::array<cm_sparse_pose, 3> refined{};
+      Check(cm_sparse_job_copy_refined_poses(job.value, refined.data(), refined.size()) ==
+                CM_SPARSE_INVALID_ARGUMENT,
+            "Custom-pair job exposed refined poses");
+      cm_sparse_job_cancel(job.value);
+      cm_sparse_result result{};
+      Check(cm_sparse_job_run(job.value, nullptr, nullptr, &result) == CM_SPARSE_CANCELLED,
+            "Custom-pair pre-run cancellation failed");
+      Check(!fs::exists(output) && NoStaging(root), "Custom-pair cancellation leaked output");
+    }
+    options = cm_sparse_default_options();
+  }
+
+  // cm_sparse_job_create_with_rough_poses validation and lifecycle.
+  {
+    auto poses = valid_poses;
+    auto rough = defaults;
+    const cm_sparse_pair* pair_ptr = nullptr;
+    size_t pair_count = 0;
+    size_t image_count = 3;
+    const cm_sparse_pose* pose_ptr = poses.data();
+    const cm_sparse_rough_pose_options* rough_ptr = &rough;
+    auto create_rough = [&](Job& job) {
+      return cm_sparse_job_create_with_rough_poses(inputs.data(),
+                                                   pose_ptr,
+                                                   image_count,
+                                                   pair_ptr,
+                                                   pair_count,
+                                                   &options,
+                                                   rough_ptr,
+                                                   output.c_str(),
+                                                   metallib,
+                                                   &job.value,
+                                                   error.data(),
+                                                   error.size());
+    };
+    auto reject_rough = [&] {
+      Job job;
+      Check(create_rough(job) == CM_SPARSE_INVALID_ARGUMENT && !job.value && error[0],
+            "Invalid rough-pose job accepted or missing diagnostic");
+      Check(!fs::exists(output) && NoStaging(root), "Invalid rough-pose job leaked output");
+    };
+    pose_ptr = nullptr;
+    reject_rough();
+    pose_ptr = poses.data();
+    image_count = 2;
+    reject_rough();
+    image_count = 3;
+    rough_ptr = nullptr;
+    reject_rough();
+    rough_ptr = &rough;
+    for (const auto& invalidate : std::vector<std::function<void(cm_sparse_rough_pose_options&)>>{
+             [](auto& v) { --v.struct_size; },
+             [](auto& v) { ++v.abi_version; },
+             [](auto& v) { v.refine_intrinsics = 2; },
+             [](auto& v) { v.refine_principal_point = 2; },
+             [](auto& v) { v.ba_passes = 0; },
+             [](auto& v) { v.ba_passes = 6; },
+             [](auto& v) { v.max_ba_iterations = 0; },
+             [](auto& v) { v.max_ba_iterations = 301; },
+             [](auto& v) { v.initial_max_reproj_error = 0.5; },
+             [](auto& v) { v.initial_max_reproj_error = 51.0; },
+             [](auto& v) {
+               v.initial_max_reproj_error = std::numeric_limits<double>::quiet_NaN();
+             },
+             [](auto& v) { v.min_tri_angle_deg = 0.0; },
+             [](auto& v) { v.min_tri_angle_deg = 11.0; },
+             [](auto& v) { v.minimum_registered_fraction = 0.0; },
+             [](auto& v) { v.minimum_registered_fraction = 1.1; }}) {
+      rough = defaults;
+      invalidate(rough);
+      reject_rough();
+    }
+    rough = defaults;
+    for (const auto& invalidate : std::vector<std::function<void(cm_sparse_pose&)>>{
+             [](auto& p) { p.camera_to_world[12] = std::numeric_limits<double>::quiet_NaN(); },
+             [](auto& p) { p.camera_to_world[0] *= 2.0; }}) {
+      poses = valid_poses;
+      invalidate(poses[1]);
+      reject_rough();
+    }
+    poses = valid_poses;
+    const std::array<cm_sparse_pair, 2> custom_pairs{{{0, 1}, {1, 2}}};
+    pair_ptr = custom_pairs.data();
+    pair_count = 0;
+    reject_rough();
+    pair_ptr = nullptr;
+    pair_count = 1;
+    reject_rough();
+
+    // Accept default schedule (pairs == nullptr, pair_count == 0).
+    pair_ptr = nullptr;
+    pair_count = 0;
+    std::array<cm_sparse_pose, 3> refined{};
+    {
+      Job job;
+      Check(create_rough(job) == CM_SPARSE_SUCCESS, error.data());
+      Check(cm_sparse_job_copy_refined_poses(job.value, refined.data(), refined.size()) ==
+                CM_SPARSE_INVALID_ARGUMENT,
+            "Unfinished rough-pose job exposed refined poses");
+      cm_sparse_job_cancel(job.value);
+      cm_sparse_result result{};
+      Check(cm_sparse_job_run(job.value, nullptr, nullptr, &result) == CM_SPARSE_CANCELLED,
+            "Rough-pose pre-run cancellation failed");
+      Check(cm_sparse_job_copy_refined_poses(job.value, refined.data(), refined.size()) ==
+                CM_SPARSE_INVALID_ARGUMENT,
+            "Cancelled rough-pose job exposed refined poses");
+      Check(!fs::exists(output) && NoStaging(root), "Rough-pose cancellation leaked output");
+    }
+    // Accept valid custom pairs and verify failure cleanup.
+    pair_ptr = custom_pairs.data();
+    pair_count = custom_pairs.size();
+    {
+      Job job;
+      Check(create_rough(job) == CM_SPARSE_SUCCESS, error.data());
+      cm_sparse_result result{};
+      Check(cm_sparse_job_run(job.value, nullptr, nullptr, &result) ==
+                CM_SPARSE_RECONSTRUCTION_FAILED,
+            cm_sparse_job_error(job.value));
+      Check(cm_sparse_job_copy_refined_poses(job.value, refined.data(), refined.size()) ==
+                CM_SPARSE_INVALID_ARGUMENT,
+            "Failed rough-pose job exposed refined poses");
+      Check(!fs::exists(output) && NoStaging(root), "Rough-pose failure leaked output");
+    }
+  }
+
+  // cm_sparse_job_create_with_partial_rough_poses validation and lifecycle.
+  {
+    auto poses = valid_poses;
+    auto rough = defaults;
+    std::array<uint8_t, 4> valid_flags = {1, 1, 1, 0};
+    const uint8_t* flags_ptr = valid_flags.data();
+    const cm_sparse_pair* pair_ptr = nullptr;
+    size_t pair_count = 0;
+    auto create_partial = [&](Job& job) {
+      return cm_sparse_job_create_with_partial_rough_poses(inputs.data(),
+                                                           poses.data(),
+                                                           flags_ptr,
+                                                           inputs.size(),
+                                                           pair_ptr,
+                                                           pair_count,
+                                                           &options,
+                                                           &rough,
+                                                           output.c_str(),
+                                                           metallib,
+                                                           &job.value,
+                                                           error.data(),
+                                                           error.size());
+    };
+    auto reject_partial = [&] {
+      Job job;
+      Check(create_partial(job) == CM_SPARSE_INVALID_ARGUMENT && !job.value && error[0],
+            "Invalid partial rough-pose job accepted or missing diagnostic");
+      Check(!fs::exists(output) && NoStaging(root),
+            "Invalid partial rough-pose job leaked output");
+    };
+    flags_ptr = nullptr;
+    reject_partial();
+    flags_ptr = valid_flags.data();
+    valid_flags = {1, 1, 1, 2};
+    reject_partial();
+    valid_flags = {1, 1, 0, 0};
+    reject_partial();
+    valid_flags = {1, 1, 1, 0};
+    poses = valid_poses;
+    poses[1].camera_to_world[12] = std::numeric_limits<double>::quiet_NaN();
+    reject_partial();
+
+    // Invalid entry (pose_valid[3] == 0) must be ignored even with NaN/garbage.
+    poses = valid_poses;
+    poses[3].camera_to_world[0] = std::numeric_limits<double>::quiet_NaN();
+    poses[3].camera_to_world[15] = 99.0;
+    {
+      Job job;
+      Check(create_partial(job) == CM_SPARSE_SUCCESS, error.data());
+      cm_sparse_job_cancel(job.value);
+      cm_sparse_result result{};
+      Check(cm_sparse_job_run(job.value, nullptr, nullptr, &result) == CM_SPARSE_CANCELLED,
+            "Partial rough-pose pre-run cancellation failed");
+      Check(!fs::exists(output) && NoStaging(root),
+            "Partial rough-pose cancellation leaked output");
+    }
+    const std::array<cm_sparse_pair, 3> custom_pairs{{{0, 1}, {1, 2}, {2, 3}}};
+    pair_ptr = custom_pairs.data();
+    pair_count = custom_pairs.size();
+    {
+      Job job;
+      Check(create_partial(job) == CM_SPARSE_SUCCESS, error.data());
+      cm_sparse_result result{};
+      Check(cm_sparse_job_run(job.value, nullptr, nullptr, &result) ==
+                CM_SPARSE_RECONSTRUCTION_FAILED,
+            cm_sparse_job_error(job.value));
+      Check(!fs::exists(output) && NoStaging(root), "Partial rough-pose failure leaked output");
+    }
+  }
+}
+
 static void BoundaryTests(const char* metallib) {
   @autoreleasepool {
     std::string pattern = (fs::temp_directory_path() / "colmap-api-tests-XXXXXX").string();
@@ -295,8 +549,10 @@ static void BoundaryTests(const char* metallib) {
       Check(!fs::exists(output) && NoStaging(root), "Mapping failure leaked output");
     }
     KnownPoseBoundaryTests(image, camera, output, root, metallib);
+    CustomPairsAndRoughPoseBoundaryTests(image, camera, output, root, metallib);
     std::puts("PASS: ABI validation, calibration, output protection, cancellation, cleanup, "
-              "repeated runs, known-pose bounds and result access");
+              "repeated runs, known-pose/rough-pose/partial-rough-pose/custom-pair bounds and "
+              "result access");
   }
 }
 

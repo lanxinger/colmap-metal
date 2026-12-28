@@ -219,7 +219,7 @@ Python bindings
 ---------------
 
 To use this fork from Python, build and install its desktop library first, then
-build PyCOLMAP from this checkout. From the repository root, with a Python 3.10+
+build PyCOLMAP from this checkout. From the repository root, with a Python 3.11+
 virtual environment activated:
 
 ```bash
@@ -242,8 +242,11 @@ links provide **upstream COLMAP** distributions and resources:
 * [Docker images](https://hub.docker.com/r/colmap/colmap).
 * [Conda packages](https://anaconda.org/conda-forge/colmap), installed with
   `conda install colmap`.
-* [PyCOLMAP wheels](https://pypi.org/project/pycolmap/) and
-  [CUDA 12 wheels](https://pypi.org/project/pycolmap-cuda12/).
+* [PyCOLMAP wheels](https://pypi.org/project/pycolmap/),
+  [CUDA 13 wheels](https://pypi.org/project/pycolmap-cuda13/) (recommended, with
+  ONNX support), and
+  [CUDA 12 wheels](https://pypi.org/project/pycolmap-cuda12/) (without ONNX
+  support).
 
 Documentation and support
 -------------------------

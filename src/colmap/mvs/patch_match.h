@@ -114,7 +114,7 @@ class PatchMatchController : public BaseController {
                        const std::string& workspace_format,
                        const std::string& pmvs_option_name,
                        const std::filesystem::path& config_path = "");
-  void Run();
+  void Run() override;
 
  private:
   void ReadWorkspace();
